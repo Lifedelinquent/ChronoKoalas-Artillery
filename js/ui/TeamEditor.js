@@ -8,46 +8,18 @@ import {
     HATS, GRAVES, VOICES, DANCES, loadTeams, saveTeams, sanitizeStyle, defaultStyle
 } from '../utils/TeamStyles.js';
 import { drawHat, drawGrave, applyDancePose } from '../engine/Cosmetics.js';
+import { drawKoalaRig, staticPose } from '../engine/KoalaRig.js';
 import { globalAudioManager } from '../engine/AudioManager.js';
 
-let keyedSprite = null;
-
-/** Koala sprite with its white background keyed out (cached). */
-function loadPreviewSprite() {
-    if (keyedSprite) return keyedSprite;
-    keyedSprite = document.createElement('canvas');
-    const img = new Image();
-    img.onload = () => {
-        const c = keyedSprite;
-        c.width = img.width;
-        c.height = img.height;
-        const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0);
-        const data = ctx.getImageData(0, 0, c.width, c.height);
-        const d = data.data;
-        const w = c.width, h = c.height;
-        const seen = new Uint8Array(w * h);
-        const stack = [0, w - 1, (h - 1) * w, h * w - 1];
-        while (stack.length) {
-            const idx = stack.pop();
-            if (seen[idx]) continue;
-            seen[idx] = 1;
-            const i = idx * 4;
-            if (d[i] > 225 && d[i + 1] > 225 && d[i + 2] > 225) {
-                d[i + 3] = 0;
-                const x = idx % w, y = (idx / w) | 0;
-                if (x > 0) stack.push(idx - 1);
-                if (x < w - 1) stack.push(idx + 1);
-                if (y > 0) stack.push(idx - w);
-                if (y < h - 1) stack.push(idx + w);
-            }
-        }
-        ctx.putImageData(data, 0, 0);
-        c.ready = true;
-    };
-    img.src = 'assets/koala_red.png';
-    return keyedSprite;
-}
+// The preview koala cycles through a few moods to show off the face
+const PREVIEW_MOODS = [
+    { expression: 'joy', arms: 'cheer' },
+    { expression: 'smug', arms: 'idle' },
+    { expression: 'focused', arms: 'idle' },
+    { expression: 'ecstatic', arms: 'cheer' },
+    { expression: 'startled', arms: 'startle' },
+    { expression: 'content', arms: 'idle' }
+];
 
 function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -202,7 +174,6 @@ export class TeamEditor {
     }
 
     startPreview() {
-        const sprite = loadPreviewSprite();
         const t0 = performance.now();
         const draw = () => {
             const c = this.previewCanvas;
@@ -227,11 +198,17 @@ export class TeamEditor {
 
             // Koala dancing on the right, 2x scale
             ctx.save();
-            ctx.translate(140, 116);
+            ctx.translate(140, 119);
             ctx.scale(2, 2);
             applyDancePose(ctx, team.dance, t);
-            if (sprite.ready) ctx.drawImage(sprite, -24, -26, 48, 48);
-            drawHat(ctx, team.hat, '#e74c3c');
+            const mood = PREVIEW_MOODS[Math.floor(t / 1.8) % PREVIEW_MOODS.length];
+            const pose = staticPose({
+                ...mood, t, teamColor: '#e74c3c',
+                look: { x: Math.sin(t * 0.9) * 0.6, y: Math.cos(t * 0.7) * 0.3 },
+                blink: (t % 3.1) < 0.14 ? Math.sin(((t % 3.1) / 0.14) * Math.PI) : 0
+            });
+            if (team.hat && team.hat !== 'none') pose.drawHat = (c) => drawHat(c, team.hat, '#e74c3c');
+            drawKoalaRig(ctx, pose);
             ctx.restore();
 
             ctx.fillStyle = '#fff';

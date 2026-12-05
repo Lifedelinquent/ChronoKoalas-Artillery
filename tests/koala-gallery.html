@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Koala rig gallery</title>
+<style>
+    body { margin: 0; background: #20242c; color: #dfe4ea; font: 13px system-ui, sans-serif; }
+    h1 { font-size: 16px; margin: 12px 16px; }
+    canvas { display: block; margin: 0 16px 16px; background: linear-gradient(#2a5298, #87ceeb 70%, #e0f7fa); border-radius: 8px; }
+</style>
+</head>
+<body>
+<h1>Koala rig gallery — every expression, arm pose and team colour (dev tool)</h1>
+<canvas id="c"></canvas>
+<script type="module">
+import { drawKoalaRig, staticPose, EXPRESSIONS, drawHeldProp } from '../js/engine/KoalaRig.js';
+import { drawHat } from '../js/engine/Cosmetics.js';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(location.search);
+const SCALE = Number(params.get('scale')) || 2.2;   // ?scale=6 for a close look
+const CELL_W = 96 * SCALE / 2, CELL_H = 110 * SCALE / 2;
+const COLS = Number(params.get('cols')) || 8;
+
+const expressions = Object.keys(EXPRESSIONS);
+const armModes = ['idle', 'cheer', 'flail', 'balance', 'startle', 'cheeks', 'belly', 'chute', 'limp', 'rope'];
+const teams = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f'];
+const hats = ['tophat', 'crown', 'helmet', 'party', 'cowboy', 'beanie', 'chef', 'viking', 'bandana'];
+const weapons = ['handgun', 'uzi', 'minigun', 'longbow', 'banana', 'petrol', 'sheep', 'girder', 'drill', 'dragonball', 'surrender'];
+
+const cells = [
+    ...expressions.map(ex => ({ label: ex, ex })),
+    ...armModes.map(a => ({ label: 'arms: ' + a, ex: 'content', arms: a })),
+    ...teams.map((c, i) => ({ label: 'team ' + c, ex: 'focused', color: c, hat: hats[i * 2] })),
+    ...hats.map(h => ({ label: 'hat: ' + h, ex: 'smug', hat: h })),
+    ...weapons.map(w => ({ label: 'prop: ' + w, ex: 'focused', weapon: w })),
+    { label: 'walk cycle', ex: 'content', walk: true },
+    { label: 'facing left', ex: 'joy', flip: -1 },
+    { label: 'dead', ex: 'dead', arms: 'limp', legs: 'limp' }
+];
+
+// ?only=joy,hurt,hat: (label prefixes) to show a subset
+const only = params.get('only');
+if (only) {
+    const keep = only.split(',');
+    cells.splice(0, cells.length, ...cells.filter(c => keep.some(k => c.label.startsWith(k))));
+}
+canvas.width = COLS * CELL_W;
+canvas.height = Math.ceil(cells.length / COLS) * CELL_H;
+window.__galleryCells = cells.length;
+
+function frame(now) {
+    const t = now / 1000;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    cells.forEach((cell, i) => {
+        const cx = (i % COLS) * CELL_W + CELL_W / 2;
+        const cy = Math.floor(i / COLS) * CELL_H + CELL_H * 0.62;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.fillStyle = 'rgba(70,110,60,0.6)';
+        ctx.fillRect(-CELL_W / 2 + 6, 15 * SCALE, CELL_W - 12, 6);
+        ctx.scale(SCALE * (cell.flip || 1), SCALE);
+        const pose = staticPose({
+            expression: cell.ex, t, arms: cell.arms || 'idle', legs: cell.legs || 'ground',
+            teamColor: cell.color || '#e74c3c', flip: cell.flip || 1,
+            look: { x: Math.sin(t * 0.8 + i) * 0.7, y: Math.cos(t * 0.6 + i) * 0.4 }
+        });
+        if (cell.arms === 'rope') pose.arms.target = { x: 2, y: -26 };
+        if (cell.walk) { pose.legs.phase = t * 9; pose.legs.amt = 1; pose.body.bob = Math.abs(Math.sin(t * 9)) * 1.3; pose.body.lean = 0.07; }
+        if (cell.hat) pose.drawHat = (c) => drawHat(c, cell.hat, cell.color || '#e74c3c');
+        if (cell.weapon) {
+            const angle = Math.sin(t) * 0.6 - 0.2;
+            pose.arms.mode = 'weapon';
+            pose.weapon = { angle, twoHanded: true, draw: (c, a) => drawHeldProp(c, cell.weapon, a, t) };
+        }
+        drawKoalaRig(ctx, pose);
+        ctx.restore();
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.fillText(cell.label, cx, Math.floor(i / COLS) * CELL_H + 14);
+    });
+    requestAnimationFrame(frame);
+}
+window.__drawGallery = () => frame(performance.now());
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

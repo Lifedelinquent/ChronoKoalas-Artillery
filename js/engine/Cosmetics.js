@@ -3,9 +3,9 @@
  * the victory-dance pose. Shared by the in-game Renderer and the team
  * editor's live preview.
  *
- * Hats are drawn in the koala sprite's local space (48px sprite centred on
- * the koala, facing right, already mirrored for left-facing koalas): the top
- * of the head sits at about y = -21, centred on x = +2.
+ * Hats are drawn with the head top at (HEAD_X, HEAD_TOP), facing right and
+ * already mirrored for left-facing koalas. KoalaRig translates/scales this
+ * frame onto its head so hats tilt and bob with it.
  */
 
 const HEAD_X = 2;

@@ -3,6 +3,17 @@
  */
 
 import { drawHat, drawGrave, applyDancePose } from './Cosmetics.js';
+import { KoalaAnimator, drawKoalaRig, drawHeldProp, TWO_HANDED, shade } from './KoalaRig.js';
+
+// Weapons without their own sprite borrow a close relative's
+const WEAPON_SPRITE_ALIAS = {
+    homing: 'bazooka',
+    mortar: 'bazooka',
+    cluster: 'grenade',
+    napalmstrike: 'airstrike',
+    minestrike: 'airstrike',
+    armageddon: 'airstrike'
+};
 
 export class Renderer {
     constructor(game) {
@@ -20,73 +31,20 @@ export class Renderer {
         // rises glide up instead of snapping. Initialized on first draw.
         this.renderWaterY = null;
 
-        // Load Sprites
-        this.sprites = {
-            red: new Image(),
-            blue: new Image(),
-            weapons: {}
-        };
+        // Koalas are drawn procedurally (KoalaRig); this drives their
+        // animation and facial expressions. Render-only state.
+        this.koalaAnimator = new KoalaAnimator();
 
-        // Load character sprites
-        this.loadTransparentSprite('assets/koala_red.png', 'red');
-        this.loadTransparentSprite('assets/koala_blue.png', 'blue');
-
-        // Load weapon sprites
-        this.sprites.weapons = {};
+        // Weapon sprites (held weapons, some projectiles)
+        this.sprites = { weapons: {} };
         const weapons = [
             'bazooka', 'grenade', 'shotgun', 'bat', 'dynamite',
             'airstrike', 'teleport', 'rope', 'mine', 'holygrenade', 'blowtorch'
         ];
         weapons.forEach(w => {
             this.sprites.weapons[w] = new Image();
-            // Use same transparent loader for weapons
             this.loadTransparentSprite(`assets/weapon_${w}.png`, `weapon_${w}`);
         });
-
-        // Tinted koala variants for teams beyond red/blue (green/yellow in
-        // 4-player games) — built lazily from the red sprite, cached per colour
-        this.tintedSprites = {};
-    }
-
-    /**
-     * Sprite (Image or canvas) for a team colour. Red and blue have real
-     * art; any other colour gets the red sprite recoloured with a
-     * source-atop overlay so 4-player squads stay tellable apart.
-     */
-    getTeamSprite(color) {
-        const c = (color || '').toLowerCase();
-        if (c === '#3498db') return this.sprites.blue;
-        if (c === '#e74c3c' || !c) return this.sprites.red;
-
-        const base = this.sprites.red;
-        // Rebuild the tint if the base sprite was swapped for the processed
-        // (background-removed) version after we cached
-        const cached = this.tintedSprites[c];
-        if (cached && cached.base === base) return cached.canvas;
-
-        if (!base.complete || base.naturalHeight === 0) return base;
-
-        const canvas = document.createElement('canvas');
-        canvas.width = base.naturalWidth;
-        canvas.height = base.naturalHeight;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(base, 0, 0);
-        ctx.globalCompositeOperation = 'source-atop';
-        ctx.globalAlpha = 0.5;
-        ctx.fillStyle = color;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        this.tintedSprites[c] = { base, canvas };
-        return canvas;
-    }
-
-    /**
-     * True when a team sprite (Image or tinted canvas) is drawable
-     */
-    isSpriteReady(sprite) {
-        if (!sprite) return false;
-        if (sprite instanceof HTMLCanvasElement) return true;
-        return sprite.complete && sprite.naturalHeight !== 0;
     }
 
     /**
@@ -345,8 +303,8 @@ export class Renderer {
      * Draw all koalas (alive and dead)
      */
     drawKoalas() {
-        const ctx = this.ctx;
         const currentKoala = this.game.getCurrentKoala();
+        this.koalaAnimator.beginFrame(this.game);
 
         for (const team of this.game.teams) {
             for (const koala of team.koalas) {
@@ -379,43 +337,39 @@ export class Renderer {
     }
 
     /**
-     * Draw a single koala
+     * Draw a single koala: the procedural rig posed by the animator
+     * (walk cycle, ears, scarf, expressions, held weapon).
      */
     drawKoala(koala, isCurrent) {
         const ctx = this.ctx;
-        const x = Math.round(koala.x);
-        const y = Math.round(koala.y);
+        const x = koala.x;
+        const y = koala.y;
+        const pose = this.koalaAnimator.update(koala, isCurrent);
+        const team = koala.team;
+        pose.teamColor = team.color;
+        const hat = team.style?.hat;
+        if (hat && hat !== 'none') pose.drawHat = (c) => drawHat(c, hat, team.color);
 
         ctx.save();
         ctx.translate(x, y);
 
+        // Soft contact shadow, before any rotation so it stays on the ground
+        if (koala.onGround) {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
+            ctx.beginPath();
+            ctx.ellipse(0, 15.5, 11 - (koala.squash ? (1 - koala.squash) * 6 : 0), 2.6, 0, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
         // Victory dance: the winning side celebrates before the results screen
         const dance = this.game.victoryDance;
-        if (dance && koala.team.alliance === dance.alliance) {
-            applyDancePose(ctx, koala.team.style?.dance || 'hop', dance.time, koala.x * 0.01);
+        if (dance && team.alliance === dance.alliance) {
+            applyDancePose(ctx, team.style?.dance || 'hop', dance.time, koala.x * 0.01);
         }
 
         // Parachute canopy while drifting down
         if (koala.parachuteDeployed) {
-            ctx.fillStyle = '#e74c3c';
-            ctx.beginPath();
-            ctx.arc(0, -45, 26, Math.PI, 0);
-            ctx.fill();
-            ctx.fillStyle = '#f5f5f0';
-            ctx.beginPath();
-            ctx.arc(0, -45, 26, Math.PI + 0.6, Math.PI + 1.2);
-            ctx.arc(0, -45, 26, -1.2, -0.6);
-            ctx.lineTo(0, -45);
-            ctx.fill();
-
-            // Strings
-            ctx.strokeStyle = '#888';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(-22, -38); ctx.lineTo(-6, -8);
-            ctx.moveTo(22, -38); ctx.lineTo(6, -8);
-            ctx.moveTo(0, -45); ctx.lineTo(0, -10);
-            ctx.stroke();
+            this.drawParachute(ctx);
         }
 
         // Apply backflip rotation if active
@@ -430,107 +384,48 @@ export class Renderer {
 
         // Squash & stretch: flatten and widen on hard landings, ease back to 1
         if (koala.squash !== undefined && koala.squash !== 1) {
+            ctx.translate(0, 15);
             ctx.scale(2 - koala.squash, koala.squash);
+            ctx.translate(0, -15);
         }
 
         // Flip based on facing direction
-        // We need to know scale X for weapon rotation logic
-        const scaleX = koala.facingLeft ? -1 : 1;
         if (koala.facingLeft) {
             ctx.scale(-1, 1);
         }
 
-        // Determine sprite based on team color
-        const sprite = this.getTeamSprite(koala.team.color);
-
-        // Draw Koala Sprite
-        if (this.isSpriteReady(sprite)) {
-            const size = 48; // Original size
-            // Draw centered but slightly moved up to align feet with ground
-            ctx.drawImage(sprite, -size / 2, -size / 2 - 2, size, size);
-        } else {
-            // Fallback: draw minimal placeholder
-            ctx.fillStyle = koala.isDying ? '#ff2828' : koala.team.color;
-            ctx.fillRect(-10, -15, 20, 30);
+        // Held weapon: the rig puts it in the koala's paws
+        if (pose.holdWeapon) {
+            const weapon = this.game.weaponManager.currentWeapon;
+            let angle = koala.aimAngle || 0;
+            if (koala.facingLeft) angle = Math.PI - angle;
+            angle = Math.atan2(Math.sin(angle), Math.cos(angle));
+            if (koala.isSwinging) {
+                // Swing in a 180-degree arc (-90 to +90 degrees relative to aim)
+                angle += (koala.swingProgress - 0.5) * Math.PI;
+            }
+            const flip = koala.facingLeft ? -1 : 1;
+            pose.weapon = {
+                angle,
+                twoHanded: TWO_HANDED.has(weapon.id),
+                draw: (c, a) => this.drawHeldWeapon(c, weapon, a, flip, pose.t)
+            };
+            pose.arms.mode = 'weapon';
         }
 
-        // Team hat (team editor)
-        drawHat(ctx, koala.team.style?.hat, koala.team.color);
+        drawKoalaRig(ctx, pose);
 
         // Dying panic: pulsing red flash in the final moment before detonating
         if (koala.isDying) {
             const flash = Math.sin(performance.now() / 45) * 0.5 + 0.5;
             ctx.save();
-            ctx.globalAlpha = flash * 0.75;
+            ctx.globalAlpha = flash * 0.55;
             ctx.globalCompositeOperation = 'lighter';
             ctx.fillStyle = 'rgb(255, 40, 40)';
             ctx.beginPath();
-            ctx.arc(0, -2, 20, 0, Math.PI * 2);
+            ctx.arc(0, -4, 22, 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
-        }
-
-        // Draw Weapon (if current koala)
-        if (isCurrent) {
-            const currentWeapon = this.game.weaponManager.currentWeapon;
-            if (currentWeapon && this.sprites.weapons[currentWeapon.id]) {
-                const weaponSprite = this.sprites.weapons[currentWeapon.id];
-                if (weaponSprite.complete && weaponSprite.naturalHeight !== 0) {
-                    ctx.save();
-
-                    // Position weapon at "hand" position (center of body, slightly up)
-                    // Matches the (-10) offset in InputManager for perfect aiming alignment
-                    ctx.translate(0, -10);
-
-                    // Rotate weapon to aim angle
-                    // aimAngle is world angle. Since we scaled by -1 if facing left, we need to adjust
-                    let rotation = koala.aimAngle;
-                    if (koala.facingLeft) {
-                        // Mirror angle across Y axis logic
-                        rotation = Math.PI - rotation;
-                    }
-
-                    // Apply melee swing rotation
-                    if (koala.isSwinging) {
-                        // Swing in a 180-degree arc (-90 to +90 degrees relative to aim)
-                        const swingArc = Math.PI;
-                        const swingOffset = (koala.swingProgress - 0.5) * swingArc;
-                        rotation += swingOffset;
-                    }
-
-                    ctx.rotate(rotation);
-
-                    // Draw weapon slightly offset so it looks held
-                    const wSize = 32; // Standard weapon sprite size
-                    // Draw from the center of the weapon sprite, slightly offset
-                    // The weapon's "pivot" point is its center, so we draw it centered
-                    // at the translated origin (0,0) after rotation.
-                    // Adjust x-offset to make it look like it's held forward.
-                    // Adjust y-offset to align with hand.
-                    ctx.drawImage(weaponSprite, 0, -wSize / 2, wSize, wSize);
-
-                    // Check for fuse timer indicator while aiming/held (only for current player)
-                    // Only show if it's adjustable (usesTimer is true but fixedTimer is not defined)
-                    if (isCurrent && currentWeapon && currentWeapon.usesTimer && currentWeapon.fixedTimer === undefined) {
-                        ctx.save();
-                        // Draw near weapon, UPRIGHT (un-rotate the aim rotation)
-                        ctx.rotate(-rotation);
-                        // Translate to position slightly above and forward of the weapon
-                        ctx.translate(15, -15);
-                        ctx.fillStyle = '#fff';
-                        ctx.strokeStyle = '#000';
-                        ctx.lineWidth = 3;
-                        ctx.font = 'bold 16px Arial';
-                        ctx.textAlign = 'center';
-                        const timerValue = (currentWeapon.fixedTimer !== undefined) ? currentWeapon.fixedTimer : (this.game.weaponManager.timer || 3);
-                        ctx.strokeText(timerValue, 0, 0);
-                        ctx.fillText(timerValue, 0, 0);
-                        ctx.restore();
-                    }
-
-                    ctx.restore();
-                }
-            }
         }
 
         ctx.restore();
@@ -547,36 +442,87 @@ export class Renderer {
         this.drawNameTag(koala);
     }
 
+    /** Parachute canopy + strings, in koala space. */
+    drawParachute(ctx) {
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillStyle = '#e74c3c';
+        ctx.beginPath();
+        ctx.arc(0, -52, 28, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f5f5f0';
+        ctx.beginPath();
+        ctx.arc(0, -52, 28, Math.PI + 0.6, Math.PI + 1.2);
+        ctx.arc(0, -52, 28, -1.2, -0.6);
+        ctx.lineTo(0, -52);
+        ctx.fill();
+
+        // Strings to the koala's raised paws
+        ctx.strokeStyle = '#888';
+        ctx.beginPath();
+        ctx.moveTo(-24, -46); ctx.lineTo(-16, -21);
+        ctx.moveTo(24, -46); ctx.lineTo(18.5, -21);
+        ctx.moveTo(-8, -52); ctx.lineTo(-16, -21);
+        ctx.moveTo(8, -52); ctx.lineTo(18.5, -21);
+        ctx.stroke();
+        ctx.restore();
+    }
+
     /**
-     * Draw a dead koala (ghost sprite - faded, tilted, with halo)
+     * Draw the current weapon in weapon space (grip at the origin, +x along
+     * the aim). Sprite if there is one, otherwise a procedural prop.
+     */
+    drawHeldWeapon(ctx, weapon, angle, flip, t) {
+        const id = weapon.id;
+        const sprite = this.sprites.weapons[WEAPON_SPRITE_ALIAS[id] || id];
+        if (sprite && sprite.complete && sprite.naturalHeight !== 0) {
+            const wSize = 30;
+            ctx.drawImage(sprite, -5, -wSize / 2, wSize, wSize);
+        } else {
+            drawHeldProp(ctx, id, angle, t);
+        }
+
+        // Fuse timer next to the weapon, upright and readable
+        if (weapon.usesTimer && weapon.fixedTimer === undefined) {
+            ctx.save();
+            ctx.rotate(-angle);
+            ctx.scale(flip, 1);
+            ctx.translate(12 * flip, -16);
+            ctx.fillStyle = '#fff';
+            ctx.strokeStyle = '#000';
+            ctx.lineWidth = 3;
+            ctx.font = 'bold 14px Arial';
+            ctx.textAlign = 'center';
+            const timerValue = this.game.weaponManager.timer || 3;
+            ctx.strokeText(timerValue, 0, 0);
+            ctx.fillText(timerValue, 0, 0);
+            ctx.restore();
+        }
+    }
+
+    /**
+     * Draw a dead koala: flat on its back with X eyes, faded, with a halo
      */
     drawDeadKoala(koala) {
         const ctx = this.ctx;
-        const x = Math.round(koala.x);
-        const y = Math.round(koala.y);
+        const x = koala.x;
+        const y = koala.y;
 
         ctx.save();
         ctx.translate(x, y);
 
-        // Ghost effect: semi-transparent
-        ctx.globalAlpha = 0.5;
-
         // Fallen over - tilted 90 degrees. While being flung by an explosion
         // (airborne), add the tumble spin so corpses ragdoll instead of gliding.
-        ctx.rotate(Math.PI / 2 + (koala.onGround ? 0 : (koala.spin || 0)));
+        ctx.translate(0, 3);
+        ctx.rotate(-Math.PI / 2 + (koala.onGround ? 0 : (koala.spin || 0)));
+        if (koala.facingLeft) ctx.scale(1, -1);
 
-        // Determine sprite based on team color
-        const sprite = this.getTeamSprite(koala.team.color);
-
-        // Draw faded koala sprite
-        if (this.isSpriteReady(sprite)) {
-            const size = 48;
-            ctx.drawImage(sprite, -size / 2, -size / 2 - 2, size, size);
-        } else {
-            // Fallback: draw grey placeholder
-            ctx.fillStyle = '#666';
-            ctx.fillRect(-10, -15, 20, 30);
-        }
+        const pose = this.koalaAnimator.deadPose(koala);
+        pose.teamColor = shade(koala.team.color, -0.35);
+        drawKoalaRig(ctx, pose);
 
         ctx.restore();
 
@@ -589,16 +535,14 @@ export class Renderer {
         // Floating animation
         const floatOffset = Math.sin(performance.now() / 500) * 3;
 
-        // Draw halo ellipse above the koala
         ctx.beginPath();
-        ctx.ellipse(x, y - 35 + floatOffset, 12, 4, 0, 0, Math.PI * 2);
+        ctx.ellipse(x, y - 30 + floatOffset, 12, 4, 0, 0, Math.PI * 2);
         ctx.stroke();
 
-        // Draw halo glow
         ctx.strokeStyle = 'rgba(255, 215, 0, 0.3)';
         ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.ellipse(x, y - 35 + floatOffset, 14, 5, 0, 0, Math.PI * 2);
+        ctx.ellipse(x, y - 30 + floatOffset, 14, 5, 0, 0, Math.PI * 2);
         ctx.stroke();
 
         ctx.restore();
@@ -611,9 +555,9 @@ export class Renderer {
         ctx.textBaseline = 'middle';
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
         ctx.lineWidth = 2;
-        ctx.strokeText(koala.name, x, y - 50 + floatOffset);
+        ctx.strokeText(koala.name, x, y - 45 + floatOffset);
         ctx.fillStyle = '#888';
-        ctx.fillText(koala.name, x, y - 50 + floatOffset);
+        ctx.fillText(koala.name, x, y - 45 + floatOffset);
         ctx.restore();
     }
 
@@ -734,10 +678,14 @@ export class Renderer {
         const armed = phase === 'armed';
 
         const length = 50;
-        const startX = koala.x;
-        const startY = koala.y - 10;
-        const endX = startX + Math.cos(worldAngle) * length;
-        const endY = startY + Math.sin(worldAngle) * length;
+        const originX = koala.x;
+        const originY = koala.y - 10;
+        // Dotted line starts clear of the koala's face; the reticle stays
+        // where it always was relative to the aim origin
+        const startX = originX + Math.cos(worldAngle) * 18;
+        const startY = originY + Math.sin(worldAngle) * 18;
+        const endX = originX + Math.cos(worldAngle) * length;
+        const endY = originY + Math.sin(worldAngle) * length;
 
         // When armed, the reticle glows gold and pulses to signal "ready to fire"
         const reticleColor = armed ? '#ffd54a' : koala.team.color;

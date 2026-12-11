@@ -62,6 +62,9 @@ export class TouchControls {
             b.dataset.action = action;
             const press = (e) => {
                 e.preventDefault();
+                // Keep receiving this finger's events even if it slides off
+                // the button, so the release always arrives
+                try { b.setPointerCapture(e.pointerId); } catch { /* not capturable */ }
                 b.classList.add('down');
                 this.game?.inputManager.dispatch({ t: 'press', a: action });
             };
@@ -74,7 +77,7 @@ export class TouchControls {
             b.addEventListener('pointerdown', press);
             b.addEventListener('pointerup', release);
             b.addEventListener('pointercancel', release);
-            b.addEventListener('pointerleave', release);
+            b.addEventListener('lostpointercapture', release);
             clusters[cluster].appendChild(b);
         }
 
@@ -88,7 +91,7 @@ export class TouchControls {
             const next = (wm.timer % 5) + 1;
             this.game.inputManager.dispatch({ t: 'press', a: 'timer' + next });
             this.game.inputManager.dispatch({ t: 'release', a: 'timer' + next });
-            this.fuseBtn.textContent = '⏱' + next;
+            this.syncFuseLabel();
         });
         const help = this.makeUtil('?', 'Controls', () => this.onHelp?.());
         util.append(weapons, this.fuseBtn, help);
@@ -100,6 +103,14 @@ export class TouchControls {
         right.className = 'touch-side touch-right';
         right.append(util, clusters.act);
         this.root.append(left, right);
+    }
+
+    /** Show the fuse the weapon manager actually has (keys can change it too). */
+    syncFuseLabel() {
+        const timer = this.game?.weaponManager?.timer;
+        if (!this.fuseBtn || timer == null) return;
+        const text = '⏱' + timer;
+        if (this.fuseBtn.textContent !== text) this.fuseBtn.textContent = text;
     }
 
     makeUtil(label, title, fn) {
@@ -124,6 +135,10 @@ export class TouchControls {
         this.canvas.addEventListener('touchend', this.onTouchEnd, { passive: false });
         this.canvas.addEventListener('touchcancel', this.onTouchEnd, { passive: false });
         this.updateVisibility();
+        this.syncFuseLabel();
+        // The fuse can also change by keyboard or a CPU/replay: follow it
+        clearInterval(this.fuseTimer);
+        this.fuseTimer = setInterval(() => this.syncFuseLabel(), 250);
     }
 
     detach() {
@@ -133,9 +148,12 @@ export class TouchControls {
             this.canvas.removeEventListener('touchend', this.onTouchEnd);
             this.canvas.removeEventListener('touchcancel', this.onTouchEnd);
         }
+        clearInterval(this.fuseTimer);
+        this.fuseTimer = null;
         this.game = null;
         this.canvas = null;
         this.touches.clear();
+        this.pinch = null;
         this.updateVisibility();
     }
 
@@ -156,10 +174,11 @@ export class TouchControls {
                 moved: false, start: performance.now()
             });
         }
-        if (this.touches.size === 2) {
+        if (this.touches.size === 2 && this.game) {
             const [a, b] = [...this.touches.values()];
             this.pinch = {
-                dist: Math.hypot(a.x - b.x, a.y - b.y),
+                // Two fingers on the same spot would make the ratio 0/0
+                dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
                 zoom: this.game.camera.zoom
             };
         }
@@ -185,7 +204,8 @@ export class TouchControls {
         if (this.touches.size === 2 && this.pinch) {
             const [a, b] = [...this.touches.values()];
             const dist = Math.hypot(a.x - b.x, a.y - b.y);
-            im.zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, this.pinch.zoom * (dist / this.pinch.dist));
+            const zoom = this.pinch.zoom * (dist / this.pinch.dist);
+            if (Number.isFinite(zoom)) im.zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, zoom);
         }
     }
 
@@ -195,13 +215,20 @@ export class TouchControls {
         for (const t of e.changedTouches) {
             const s = this.touches.get(t.identifier);
             this.touches.delete(t.identifier);
-            if (!s || !im || this.pinch) continue;
+            if (!s || !im || this.pinch || this.pinchEnded) continue;
             // A tap (not a drag): aim there, or place a target
             if (!s.moved && performance.now() - s.start < 500) {
                 this.tap(t.clientX, t.clientY);
             }
         }
-        if (this.touches.size < 2) this.pinch = this.touches.size === 0 ? null : this.pinch;
+        // A pinch ends as soon as a finger lifts (a stale pinch would keep
+        // swallowing taps and zoom from an outdated distance)
+        if (this.touches.size < 2) {
+            if (this.pinch) this.pinchEnded = this.touches.size > 0;
+            this.pinch = null;
+        }
+        // The finger left over from a pinch shouldn't count as a tap
+        if (this.touches.size === 0) this.pinchEnded = false;
     }
 
     tap(clientX, clientY) {

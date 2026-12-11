@@ -48,16 +48,12 @@ export const ProjectileSystem = {
         if (this.projectilePool.length >= this.maxPoolSize) {
             return;
         }
+        // Only real Projectiles, and never the same one twice
+        if (typeof projectile.release !== 'function' || projectile._pooled) return;
 
-        // Reset projectile properties for reuse
-        projectile.destroyed = false;
-        projectile.stationary = false;
-        projectile.timerStarted = false;
-        projectile.timeOnGround = 0;
-        projectile.bounceCount = 0;
-        projectile.isTriggered = false;
-        projectile.triggerTimer = 0;
-        projectile.shooter = null;
+        // Keep it marked destroyed while it sits in the pool (any stale
+        // reference sees a dead projectile); reset() revives it on reuse
+        projectile.release();
 
         this.projectilePool.push(projectile);
     },
@@ -70,9 +66,13 @@ export const ProjectileSystem = {
      * treating them as active would loop the retreat phase forever.
      */
     hasBlockingProjectiles() {
+        // A kamikaze dash in progress is the turn's "projectile"
+        if (this.kamikazeState) return true;
         for (let i = 0; i < this.projectiles.length; i++) {
             const p = this.projectiles[i];
-            if (!p.stationary || (p.timer !== null && p.timerStarted) || p.isTriggered) {
+            if (!p.stationary || (p.timer != null && p.timerStarted) || p.isTriggered ||
+                // Holy Hand Grenade: always blows once it settles
+                p.explodesOnSettle) {
                 return true;
             }
         }
@@ -197,6 +197,33 @@ export const ProjectileSystem = {
 
             let hitResult = null; // { type: 'terrain'|'koala', x, y, koala? }
 
+            // Broad phase: only koalas/crates near this frame's swept segment
+            // can be hit. Pass-through weapons (mines, dynamite, ...) never
+            // stop on a koala, so they skip koalas entirely.
+            const passThrough = !!proj.weapon?.noContactExplosion;
+            const minX = Math.min(prevX, proj.x), maxX = Math.max(prevX, proj.x);
+            const minY = Math.min(prevY, proj.y), maxY = Math.max(prevY, proj.y);
+            const nearKoalas = this._ccdKoalas || (this._ccdKoalas = []);
+            const nearCrates = this._ccdCrates || (this._ccdCrates = []);
+            nearKoalas.length = 0;
+            nearCrates.length = 0;
+            if (!passThrough) {
+                for (const team of this.teams) {
+                    for (const koala of team.koalas) {
+                        if (!koala.isAlive || koala === proj.shooter) continue;
+                        if (koala.x < minX - 20 || koala.x > maxX + 20 ||
+                            koala.y < minY - 20 || koala.y > maxY + 20) continue;
+                        nearKoalas.push(koala);
+                    }
+                }
+            }
+            for (const crate of this.lootManager.crates) {
+                if (crate.collected) continue;
+                if (crate.x < minX - 16 || crate.x > maxX + 16 ||
+                    crate.y < minY - 16 || crate.y > maxY + 16) continue;
+                nearCrates.push(crate);
+            }
+
             for (let s = 1; s <= steps; s++) {
                 const t = s / steps;
                 const checkX = prevX + dx * t;
@@ -204,20 +231,13 @@ export const ProjectileSystem = {
 
                 // 1. Check koalas first at this step (koalas block projectiles before the terrain behind them does)
                 let hitKoala = null;
-                for (const team of this.teams) {
-                    for (const koala of team.koalas) {
-                        // Skip the shooter
-                        if (koala === proj.shooter) continue;
-
-                        if (koala.isAlive) {
-                            const dist = Math.hypot(checkX - koala.x, checkY - koala.y);
-                            if (dist < 20) { // Collision radius
-                                hitKoala = koala;
-                                break;
-                            }
-                        }
+                for (let k = 0; k < nearKoalas.length; k++) {
+                    const koala = nearKoalas[k];
+                    const ddx = checkX - koala.x, ddy = checkY - koala.y;
+                    if (ddx * ddx + ddy * ddy < 400) { // Collision radius 20
+                        hitKoala = koala;
+                        break;
                     }
-                    if (hitKoala) break;
                 }
 
                 if (hitKoala) {
@@ -225,19 +245,26 @@ export const ProjectileSystem = {
                     break;
                 }
 
-                // 2. Crates block shots too — hitting one blows it up (WA-style)
+                // 2. Crates block shots too — hitting one blows it up (WA-style).
+                // A pass-through weapon sets the crate off and keeps flying.
                 let hitCrate = null;
-                for (const crate of this.lootManager.crates) {
+                for (let c = 0; c < nearCrates.length; c++) {
+                    const crate = nearCrates[c];
                     if (crate.collected) continue;
-                    if (Math.hypot(checkX - crate.x, checkY - crate.y) < 16) {
+                    const ddx = checkX - crate.x, ddy = checkY - crate.y;
+                    if (ddx * ddx + ddy * ddy < 256) { // radius 16
                         hitCrate = crate;
                         break;
                     }
                 }
 
                 if (hitCrate) {
-                    hitResult = { type: 'crate', x: checkX, y: checkY, crate: hitCrate };
-                    break;
+                    if (passThrough) {
+                        this.lootManager.destroyCrate(hitCrate);
+                    } else {
+                        hitResult = { type: 'crate', x: checkX, y: checkY, crate: hitCrate };
+                        break;
+                    }
                 }
 
                 // 3. Check terrain next at this step
@@ -254,25 +281,17 @@ export const ProjectileSystem = {
                 proj.y = hitResult.y;
 
                 if (hitResult.type === 'koala') {
-                    // Check if this weapon should explode on contact
-                    if (proj.weapon.noContactExplosion) {
-                        // Don't explode, just pass through/bounce
-                        log.debug(proj.weapon.name, 'hit koala but noContactExplosion is true');
-                    } else {
-                        // Normal explosion on contact
-                        this.handleProjectileImpact(proj, hitResult.koala);
-                        this.removeProjectile(i);
-                    }
+                    // (pass-through weapons never get here — see broad phase)
+                    this.handleProjectileImpact(proj, hitResult.koala);
+                    this.removeProjectile(i);
                     continue;
                 }
                 else if (hitResult.type === 'crate') {
-                    // Shot crate blows up (its own fused blast); the shell
-                    // explodes on the box unless it's a pass-through weapon
+                    // Shot crate blows up (its own fused blast) and the shell
+                    // explodes on the box
                     this.lootManager.destroyCrate(hitResult.crate);
-                    if (!proj.weapon.noContactExplosion) {
-                        this.handleProjectileImpact(proj);
-                        this.removeProjectile(i);
-                    }
+                    this.handleProjectileImpact(proj);
+                    this.removeProjectile(i);
                     continue;
                 }
                 else if (hitResult.type === 'terrain') {
@@ -284,9 +303,13 @@ export const ProjectileSystem = {
                         if (speed > 40) {
                             // Still moves - bounce!
                             // Reflect velocity: v = v - 2(v.n)n
+                            // (only when heading INTO the surface — reflecting
+                            // an outgoing velocity would drive it back in)
                             const dot = proj.vx * normal.x + proj.vy * normal.y;
-                            proj.vx = (proj.vx - 2 * dot * normal.x) * proj.bounciness;
-                            proj.vy = (proj.vy - 2 * dot * normal.y) * proj.bounciness;
+                            if (dot < 0) {
+                                proj.vx = (proj.vx - 2 * dot * normal.x) * proj.bounciness;
+                                proj.vy = (proj.vy - 2 * dot * normal.y) * proj.bounciness;
+                            }
 
                             // Push out along normal to prevent getting stuck
                             proj.x += normal.x * 4;
@@ -327,7 +350,7 @@ export const ProjectileSystem = {
                         proj.y += normal.y * 2;
 
                         this.audioManager.playBounce(); // Sound effect for landing
-                    } else if (proj.timer !== null && proj.timerStarted) {
+                    } else if (proj.timer != null && proj.timerStarted) {
                         // Has timer (dynamite, etc.) - stick to terrain and wait for timer
                         proj.vx = 0;
                         proj.vy = 0;
@@ -446,6 +469,7 @@ export const ProjectileSystem = {
 
         // Double damage crate buff (applies while the collecting team is shooting)
         const damageMultiplier = this.getDamageMultiplier();
+        let anyDamage = false;
 
         // Create explosion
         if (weapon.explosionRadius > 0) {
@@ -507,6 +531,7 @@ export const ProjectileSystem = {
                 if (koala.isAlive) {
                     const damage = Math.round(launchDamage);
                     koala.takeDamage(damage);
+                    if (damage > 0) anyDamage = true;
 
                     // Play damage sound
                     if (damage > 0) {
@@ -532,8 +557,10 @@ export const ProjectileSystem = {
         // Use ?? so weapons with an explicit directDamage of 0 (bazooka etc.)
         // don't get a phantom double-damage bonus on direct hits
         const directDamage = Math.round((weapon.directDamage ?? weapon.damage) * damageMultiplier);
-        if (directHitKoala && directDamage > 0) {
+        // (not on a target the blast itself already finished off)
+        if (directHitKoala && directDamage > 0 && directHitKoala.isAlive && directHitKoala.health > 0) {
             directHitKoala.takeDamage(directDamage);
+            anyDamage = true;
             if (projectile.shooter && directHitKoala.team.alliance !== projectile.shooter.team?.alliance) {
                 this.stats?.onImpactHit(projectile, projectile.x, projectile.y);
             }
@@ -552,6 +579,8 @@ export const ProjectileSystem = {
                 projectile.shooter.damageDealt = (projectile.shooter.damageDealt || 0) + directDamage;
             }
         }
+
+        if (anyDamage) this.updateTeamHealth();
 
         // Create particles
         this.createExplosionParticles(projectile.x, projectile.y, weapon.explosionRadius);

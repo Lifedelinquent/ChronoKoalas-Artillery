@@ -33,13 +33,18 @@ export function captureTurnState(game) {
         turn: [
             tm.turnCounter, tm.currentTeamIndex, tm.currentKoalaIndex,
             tm.roundNumber, tm.lastTeamIndex, n(tm.turnTime),
-            n(tm.elapsedGameTime), b(tm.suddenDeathActive)
+            n(tm.elapsedGameTime), b(tm.suddenDeathActive),
+            n(tm.turnTimer), String(tm.phase || ''), n(tm.retreatTimer),
+            n(tm.projectileGraceTimer)
         ],
+        // Active weapon and fuse setting (the driver's next shot uses them)
+        weapon: [game.weaponManager.currentWeapon?.id || '', n(game.weaponManager.timer ?? -1)],
         env: [n(game.wind), n(game.waterLevel)],
         rng: [game.seededRandom.getState(), game.hostRandom.getState()],
         koalas: game.teams.map(team => team.koalas.map(k => [
             n(k.x), n(k.y), n(k.vx), n(k.vy), n(k.health),
-            b(k.isAlive), b(k.onGround), b(k.facingLeft), n(k.aimAngle), b(k.vanished)
+            b(k.isAlive), b(k.onGround), b(k.facingLeft), n(k.aimAngle), b(k.vanished),
+            b(k.isDying), n(k.dyingTimer)
         ])),
         teams: game.teams.map(team => {
             const ammo = {};
@@ -57,9 +62,16 @@ export function captureTurnState(game) {
         }),
         crates: game.lootManager.serializeCrates(),
         nextCrateId: game.lootManager.nextCrateId,
+        // Resting mines with everything that decides when and how hard they
+        // go off (fuse, effect seed, trigger state, blast stats)
         mines: game.projectiles
             .filter(p => p.type === 'mine' && p.stationary)
-            .map(p => [n(p.x), n(p.y), b(p.isDud), b(p.dudActivated)]),
+            .map(p => [
+                n(p.x), n(p.y), b(p.isDud), b(p.dudActivated),
+                n(p.triggerDelay), (p.effectSeed >>> 0), b(p.isTriggered), n(p.triggerTimer),
+                String(p.weapon?.id || 'mapmine'), n(p.weapon?.damage), n(p.weapon?.explosionRadius),
+                n(p.weapon?.knockback), p.timer == null ? -1 : n(p.timer), b(p.timerStarted), n(p.timeOnGround)
+            ]),
         drums: game.oilDrums.map(d => [
             d.id, n(d.x), n(d.y), n(d.hp), d.effectSeed >>> 0,
             n(d.igniteTimer), b(d.falling), n(d.vy)
@@ -98,17 +110,27 @@ export function applyTurnState(game, state) {
     game.frame = state.frame;
     game.simTime = state.simTime;
 
-    const [turnCounter, teamIndex, koalaIndex, round, lastTeam, turnTime, elapsed, sudden] = state.turn;
+    const [turnCounter, teamIndex, koalaIndex, round, lastTeam, turnTime, elapsed, sudden,
+        turnTimer, phase, retreatTimer, graceTimer] = state.turn;
     tm.turnCounter = turnCounter;
     tm.currentTeamIndex = teamIndex;
     tm.currentKoalaIndex = koalaIndex;
     tm.roundNumber = round;
     tm.lastTeamIndex = lastTeam;
     tm.turnTime = turnTime;
-    tm.turnTimer = Math.min(tm.turnTimer, turnTime);
+    tm.turnTimer = turnTimer ?? turnTime;
     tm.elapsedGameTime = elapsed;
     if (sudden && !tm.suddenDeathActive) tm.activateSuddenDeath();
     tm.suddenDeathActive = !!sudden;
+    if (phase) tm.phase = phase;
+    tm.retreatTimer = retreatTimer ?? 0;
+    tm.projectileGraceTimer = graceTimer ?? 0;
+    // Our own end-of-turn bookkeeping belonged to the timeline we just left,
+    // and so do our pending delayed callbacks (a settle-wait chain, fuses):
+    // they close over objects this snapshot replaces (drums, crates) and
+    // would advance the turn on our schedule, not the host's
+    tm.damageProcessed = false;
+    game.delayedActions = [];
 
     game.wind = state.env[0];
     game.waterLevel = state.env[1];
@@ -119,7 +141,8 @@ export function applyTurnState(game, state) {
         list.forEach((kd, i) => {
             const koala = team.koalas[i];
             if (!koala) return;
-            const [x, y, vx, vy, health, alive, onGround, facingLeft, aimAngle, vanished] = kd;
+            const [x, y, vx, vy, health, alive, onGround, facingLeft, aimAngle, vanished,
+                isDying, dyingTimer] = kd;
             koala.x = x;
             koala.y = y;
             koala.vx = vx;
@@ -140,6 +163,9 @@ export function applyTurnState(game, state) {
                 koala.isDying = false;
             }
             koala.vanished = !!vanished;
+            // Never leave a healthy koala stuck mid-death from our timeline
+            koala.isDying = !!isDying && koala.isAlive;
+            koala.dyingTimer = dyingTimer || 0;
         });
     });
 
@@ -163,13 +189,25 @@ export function applyTurnState(game, state) {
     // left alone — a turn only starts once everything has landed)
     game.projectiles = game.projectiles.filter(p => !(p.type === 'mine' && p.stationary));
     const fixed = () => 0.5; // no RNG draws: every value comes from the snapshot
-    for (const [x, y, isDud, dudActivated] of state.mines) {
+    for (const [x, y, isDud, dudActivated, triggerDelay, effectSeed, isTriggered, triggerTimer,
+        weaponId, damage, radius, knockback, timer, timerStarted, timeOnGround] of state.mines) {
         game.spawnLandmine(x, y + 5, fixed);
         const mine = game.projectiles[game.projectiles.length - 1];
         mine.x = x;
         mine.y = y;
         mine.isDud = !!isDud;
         mine.dudActivated = !!dudActivated;
+        if (triggerDelay !== undefined) {
+            mine.triggerDelay = triggerDelay;
+            mine.effectSeed = effectSeed >>> 0;
+            mine._effectRand = null;
+            mine.isTriggered = !!isTriggered;
+            mine.triggerTimer = triggerTimer;
+            mine.weapon = { ...mine.weapon, id: weaponId, damage, explosionRadius: radius, knockback };
+            mine.timer = timer === -1 ? null : timer;
+            mine.timerStarted = !!timerStarted;
+            mine.timeOnGround = timeOnGround;
+        }
     }
 
     game.oilDrums = state.drums.map(([id, x, y, hp, effectSeed, igniteTimer, falling, vy]) => ({
@@ -186,13 +224,15 @@ export function applyTurnState(game, state) {
     game.seededRandom.setState(state.rng[0]);
     game.hostRandom.setState(state.rng[1]);
 
-    // Point the weapon bar at the (possibly corrected) current team
+    // Point the weapon bar at the (possibly corrected) current team, on the
+    // host's active weapon and fuse
     const team = game.teams[tm.currentTeamIndex];
     if (team?.weapons) {
         game.weaponManager.weapons = team.weapons;
-        const id = game.weaponManager.currentWeapon?.id;
+        const id = state.weapon?.[0] || game.weaponManager.currentWeapon?.id;
         game.weaponManager.selectWeapon(id && team.weapons[id] ? id : 'bazooka');
     }
+    if (state.weapon && state.weapon[1] !== -1) game.weaponManager.timer = state.weapon[1];
     game.rebuildSpatialGrid();
     game.updateTeamHealth();
     game.updateWindDisplay();

@@ -67,7 +67,7 @@ export class Physics {
             return;
         }
 
-        const prevY = entity.y;
+        const wasOnGround = !!entity.onGround;
 
         // Low gravity crate buff: everything falls gently during that team's turn
         const gravityScale = this.game.getCurrentTeam?.()?.buffs?.lowGravity ? 0.45 : 1;
@@ -97,6 +97,7 @@ export class Physics {
         }
 
         // Apply velocity
+        const prevX = entity.x;
         entity.x += entity.vx * dt;
         entity.y += entity.vy * dt;
 
@@ -109,7 +110,7 @@ export class Physics {
         entity.vx *= Math.pow(frictionCoeff, dt * 60);
 
         // Terrain collision
-        this.resolveTerrainCollision(entity);
+        this.resolveTerrainCollision(entity, prevX);
 
         // Worms-style slope skid: accelerate downhill while standing on
         // terrain too steep to stick to
@@ -121,8 +122,13 @@ export class Physics {
             entity.peakY = entity.y;
         }
 
-        // Check for landing impact or falling
-        const justLanded = entity.onGround && prevY < entity.y && entity.vy >= 0;
+        // Landing = airborne last tick, grounded now (catches slope landings,
+        // and doesn't re-fire every tick while walking downhill)
+        const justLanded = entity.onGround && !wasOnGround;
+
+        // Walking/skidding on the ground: the fall reference follows the
+        // feet, so stepping off a ledge measures the drop from the ledge
+        if (entity.onGround && !justLanded) entity.peakY = entity.y;
 
         if (justLanded) {
             const fallAmount = entity.y - entity.peakY;
@@ -138,8 +144,9 @@ export class Physics {
 
                     // If this is the current player's koala, end their turn
                     const currentKoala = this.game.getCurrentKoala();
-                    const interactivePhase = this.game.phase === 'aiming' ||
-                        this.game.phase === 'firing' || this.game.phase === 'armed';
+                    const phase = this.game.phase;
+                    const interactivePhase = phase === 'aiming' || phase === 'firing' ||
+                        phase === 'armed' || phase === 'blowtorch' || phase === 'drill';
                     if (damage > 0 && entity === currentKoala && interactivePhase) {
                         log.debug('🛑 Fall damage ends turn!');
                         this.game.endTurn();
@@ -214,7 +221,7 @@ export class Physics {
     /**
      * Resolve collision with terrain
      */
-    resolveTerrainCollision(entity) {
+    resolveTerrainCollision(entity, prevX = entity.x) {
         const terrain = this.game.terrain;
         const wasOnGround = entity.onGround;
         entity.onGround = false;
@@ -248,16 +255,45 @@ export class Physics {
                 return; // Let them leave the ground
             }
 
-            // Find surface normal (walk up)
+            // Find the surface (walk up). A legit landing from above only
+            // sinks a few pixels in; a deep walk-up while moving sideways
+            // means we flew INTO a cliff face — treat that as a wall (handled
+            // by the side checks below) instead of teleporting on top of it.
+            const maxStepUp = 24;
+            const startY = groundY;
             while (groundY > 0 && terrain.checkCollision(entity.x, groundY)) {
                 groundY--;
             }
+            if (startY - groundY > maxStepUp && Math.abs(entity.vx) > 40 && prevX !== entity.x) {
+                // Bounce off the cliff face: back to last tick's column
+                // (where we were clear) and resolve the landing there
+                entity.x = prevX;
+                entity.vx = -entity.vx * this.bounciness;
+                groundY = startY;
+                if (terrain.checkCollision(entity.x, groundY)) {
+                    while (groundY > 0 && terrain.checkCollision(entity.x, groundY)) groundY--;
+                } else {
+                    // Clear at the old column: find the ground just below (or none)
+                    hitGround = false;
+                    for (let offset = -2; offset <= searchDown; offset++) {
+                        if (terrain.checkCollision(entity.x, footY + offset)) {
+                            hitGround = true;
+                            groundY = Math.floor(footY + offset);
+                            while (groundY > 0 && terrain.checkCollision(entity.x, groundY)) groundY--;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hitGround) {
 
             // Snap entity Y so it sits perfectly on the ground pixel
             const targetY = (groundY + 1) - entity.height / 2;
 
             // SMOOTH STICKY FEET: Limit downward snapping to prevent teleportation jitter on steep slopes
-            if (entity.onGround && targetY > entity.y) {
+            if (wasOnGround && targetY > entity.y) {
                 // Moving down slope: ease it (max 4px per frame)
                 entity.y = Math.min(entity.y + 4, targetY);
             } else {
@@ -274,6 +310,10 @@ export class Physics {
             // along the surface and they skid downhill instead.
             if (!wasOnGround) {
                 const slope = this.getSlopeAt(entity.x, entity.y + entity.height / 2);
+                // updateSliding re-uses this sample on the same tick
+                entity._slopeX = entity.x;
+                entity._slopeY = entity.y;
+                entity._slope = slope;
                 const steep = slope !== null && Math.abs(slope) > this.stickSlope;
 
                 if (steep) {
@@ -309,16 +349,23 @@ export class Physics {
             entity.jumpType = null;
         }
 
-        // Check head (for ceilings)
+        // Check head (for ceilings). Bounded: if there's no air within a
+        // body height below the head, we're embedded, not under a ceiling.
         const headY = entity.y - entity.height / 2;
         if (terrain.checkCollision(entity.x, headY)) {
             let ceilingY = headY;
-            while (ceilingY < this.game.worldHeight && terrain.checkCollision(entity.x, ceilingY)) {
+            const limit = Math.min(this.game.worldHeight, headY + entity.height + 10);
+            while (ceilingY < limit && terrain.checkCollision(entity.x, ceilingY)) {
                 ceilingY++;
             }
-            entity.y = ceilingY + entity.height / 2;
-            entity.vy = Math.abs(entity.vy) * 0.5; // Bounce down
+            if (ceilingY < limit) {
+                entity.y = ceilingY + entity.height / 2;
+                entity.vy = Math.abs(entity.vy) * 0.5; // Bounce down
+            }
         }
+
+        // Side push-out is bounded the same way (a koala's width plus a margin)
+        const sideLimit = entity.width + 16;
 
         // Check sides
         const sideCheckY = entity.y;
@@ -326,21 +373,27 @@ export class Physics {
         // Right side
         if (terrain.checkCollision(entity.x + entity.width / 2, sideCheckY)) {
             let wallX = entity.x + entity.width / 2;
-            while (wallX > 0 && terrain.checkCollision(wallX, sideCheckY)) {
+            const stop = Math.max(0, wallX - sideLimit);
+            while (wallX > stop && terrain.checkCollision(wallX, sideCheckY)) {
                 wallX--;
             }
-            entity.x = wallX - entity.width / 2;
-            entity.vx = -entity.vx * this.bounciness;
+            if (wallX > stop) {
+                entity.x = wallX - entity.width / 2;
+                entity.vx = -entity.vx * this.bounciness;
+            }
         }
 
         // Left side
         if (terrain.checkCollision(entity.x - entity.width / 2, sideCheckY)) {
             let wallX = entity.x - entity.width / 2;
-            while (wallX < this.game.worldWidth && terrain.checkCollision(wallX, sideCheckY)) {
+            const stop = Math.min(this.game.worldWidth, wallX + sideLimit);
+            while (wallX < stop && terrain.checkCollision(wallX, sideCheckY)) {
                 wallX++;
             }
-            entity.x = wallX + entity.width / 2;
-            entity.vx = -entity.vx * this.bounciness;
+            if (wallX < stop) {
+                entity.x = wallX + entity.width / 2;
+                entity.vx = -entity.vx * this.bounciness;
+            }
         }
     }
 
@@ -351,27 +404,28 @@ export class Physics {
      * surface within range on one side (e.g. standing on a ledge lip).
      */
     getSlopeAt(x, footY) {
-        const terrain = this.game.terrain;
         const span = 6;
-
-        const surfaceY = (sx) => {
-            if (terrain.checkCollision(sx, footY)) {
-                // Inside terrain — walk up to the surface
-                let y = footY;
-                while (y > footY - 24 && terrain.checkCollision(sx, y - 1)) y--;
-                return y;
-            }
-            // In air — scan down a short way for the surface
-            for (let d = 1; d <= 18; d++) {
-                if (terrain.checkCollision(sx, footY + d)) return footY + d;
-            }
-            return null;
-        };
-
-        const yL = surfaceY(x - span);
-        const yR = surfaceY(x + span);
-        if (yL === null || yR === null) return null;
+        const yL = this.surfaceYNear(x - span, footY);
+        if (yL === null) return null;
+        const yR = this.surfaceYNear(x + span, footY);
+        if (yR === null) return null;
         return (yR - yL) / (span * 2);
+    }
+
+    /** Surface height near footY at column sx (null if none within range). */
+    surfaceYNear(sx, footY) {
+        const terrain = this.game.terrain;
+        if (terrain.checkCollision(sx, footY)) {
+            // Inside terrain — walk up to the surface
+            let y = footY;
+            while (y > footY - 24 && terrain.checkCollision(sx, y - 1)) y--;
+            return y;
+        }
+        // In air — scan down a short way for the surface
+        for (let d = 1; d <= 18; d++) {
+            if (terrain.checkCollision(sx, footY + d)) return footY + d;
+        }
+        return null;
     }
 
     /**
@@ -387,7 +441,11 @@ export class Physics {
             return;
         }
 
-        const slope = this.getSlopeAt(entity.x, entity.y + entity.height / 2);
+        // Landing this tick already sampled the slope at this exact spot
+        const slope = (entity._slopeX === entity.x && entity._slopeY === entity.y)
+            ? entity._slope
+            : this.getSlopeAt(entity.x, entity.y + entity.height / 2);
+        entity._slopeX = NaN;
         // Hysteresis: it takes stickSlope (~60°) to START a skid, but an
         // active skid keeps going until the ground eases below slideRelease
         const threshold = entity.isSliding ? this.slideRelease : this.stickSlope;
@@ -413,7 +471,8 @@ export class Physics {
         // Apply gravity (some projectiles may have custom gravity;
         // the low-gravity crate buff floats shots too)
         const gravityScale = this.game.getCurrentTeam?.()?.buffs?.lowGravity ? 0.45 : 1;
-        const gravityMult = proj.gravityMultiplier || 1;
+        // ?? not ||: a gravityMultiplier of 0 (guns, powered homing) is real
+        const gravityMult = proj.gravityMultiplier ?? 1;
         proj.vy += this.gravity * gravityMult * gravityScale * dt;
 
         // Apply wind

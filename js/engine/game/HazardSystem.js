@@ -88,16 +88,24 @@ export const HazardSystem = {
                     fire.settled = false;
                 }
 
+                // Sudden-death water rose over it: doused
+                if (fire.y > this.waterLevel) {
+                    this.firePatches.splice(i, 1);
+                    continue;
+                }
+
                 // Burn nearby koalas a tick at a time
                 fire.tickTimer += dt;
                 if (fire.tickTimer >= 0.45) {
                     fire.tickTimer = 0;
 
+                    let burned = false;
                     for (const team of this.teams) {
                         for (const koala of team.koalas) {
                             if (!koala.isAlive) continue;
                             if (Math.hypot(koala.x - fire.x, koala.y - fire.y) < 30) {
                                 koala.takeDamage(5);
+                                burned = true;
                                 // A hop so the burn is felt and escapable
                                 koala.applyKnockback((koala.x >= fire.x ? 1 : -1) * 60, -120);
                                 this.createFloatingText(koala.x, koala.y - 40, '-5', '#ff8800');
@@ -105,7 +113,7 @@ export const HazardSystem = {
                             }
                         }
                     }
-                    this.updateTeamHealth();
+                    if (burned) this.updateTeamHealth();
 
                     // Flames lick a nearby oil drum? Light its fuse.
                     for (const drum of this.oilDrums) {

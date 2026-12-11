@@ -7,7 +7,8 @@
  * pause, speed (1x-8x), skip to the next turn, and exit.
  */
 
-import { ReplayStore, validateReplay } from '../replay/Replay.js';
+import { safeColor } from '../utils/Sanitize.js';
+import { ReplayStore, validateReplay, REPLAY_VERSION } from '../replay/Replay.js';
 
 function fmtDuration(frames) {
     const s = Math.round((frames || 0) / 60);
@@ -71,7 +72,7 @@ export class ReplayUI {
             (r.teams || []).forEach((t, i) => {
                 if (i > 0) teams.appendChild(document.createTextNode(' vs '));
                 const span = el('span', null, t.name);
-                span.style.color = t.color;
+                span.style.color = safeColor(t.color);
                 teams.appendChild(span);
             });
             info.appendChild(teams);
@@ -81,20 +82,31 @@ export class ReplayUI {
 
             const actions = el('div', 'replay-actions');
             const watch = el('button', 'menu-btn primary small', '▶ Watch');
-            watch.addEventListener('click', () => {
+            const outdated = (r.version ?? 1) < REPLAY_VERSION;
+            if (outdated) {
+                watch.disabled = true;
+                watch.title = 'Recorded with an older version of the game — it can no longer be played back';
+            }
+            watch.addEventListener('click', async () => {
+                const full = await ReplayStore.get(r.id);
+                if (!full) { alert('That replay could not be loaded.'); return; }
+                const err = validateReplay(full);
+                if (err) { alert(err); return; }
                 this.close();
-                this.hooks.onWatch(r);
+                this.hooks.onWatch(full);
             });
             const pin = el('button', 'menu-btn secondary small', r.pinned ? '📌' : '📍');
             pin.title = r.pinned ? 'Pinned (never auto-deleted)' : 'Pin so it is never auto-deleted';
             pin.addEventListener('click', async () => {
-                r.pinned = !r.pinned;
-                await ReplayStore.save(r);
+                await ReplayStore.setPinned(r.id, !r.pinned);
                 this.refresh();
             });
             const dl = el('button', 'menu-btn secondary small', '💾');
             dl.title = 'Download .koalareplay file';
-            dl.addEventListener('click', () => ReplayStore.download(r));
+            dl.addEventListener('click', async () => {
+                const full = await ReplayStore.get(r.id);
+                if (full) ReplayStore.download(full);
+            });
             const del = el('button', 'menu-btn danger small', '🗑');
             del.title = 'Delete';
             del.addEventListener('click', async () => {
@@ -155,7 +167,9 @@ export class ReplayUI {
         const exit = el('button', 'replay-btn danger', '✕ Exit');
         bar.append(label, pause, speedBtn, skip, progress, exit);
 
+        let ended = false;
         const togglePause = () => {
+            if (ended) return; // the button is "Watch again" now
             game.isPaused = !game.isPaused;
             pause.textContent = game.isPaused ? '▶' : '⏸';
             game.lastTime = performance.now();
@@ -168,8 +182,12 @@ export class ReplayUI {
         });
         skip.addEventListener('click', () => this.skipTurn());
         exit.addEventListener('click', () => onExit());
+        this.skipBtn = skip;
 
-        game.on('replayEnded', () => {
+        this.offReplayEnded = game.on('replayEnded', () => {
+            ended = true;
+            this.cancelSkip();
+            skip.disabled = true;
             label.textContent = '🎬 END';
             pause.textContent = '↺ Again';
             pause.title = 'Watch again';
@@ -190,24 +208,54 @@ export class ReplayUI {
         }, 250);
     }
 
-    /** Fast-forward the simulation (no rendering) until a new turn starts. */
+    /**
+     * Fast-forward the simulation until a new turn starts. Runs in slices of
+     * ~10 ms per animation frame so the tab stays responsive, and stops at
+     * the end of the recording (where update() no longer advances frames).
+     */
     skipTurn() {
         const game = this.game;
-        if (!game || game.isGameOver) return;
+        if (!game || game.isGameOver || game.replayEnded || this.skipRaf) return;
         const turn = game.turnManager.turnCounter;
         const limit = game.frame + 60 * 120;
-        while (!game.isGameOver && game.frame < limit && !game.simFrozen() &&
-            !(game.turnManager.turnCounter !== turn && game.phase === 'aiming')) {
-            game.update(1 / 60);
-        }
-        game.lastTime = performance.now();
+        const done = () => game.isGameOver || game.replayEnded || game.frame >= limit ||
+            game.simFrozen() || (game.turnManager.turnCounter !== turn && game.phase === 'aiming');
+        if (this.skipBtn) this.skipBtn.disabled = true;
+
+        const slice = () => {
+            this.skipRaf = null;
+            if (this.game !== game) return;
+            const until = performance.now() + 10;
+            while (!done() && performance.now() < until) {
+                const before = game.frame;
+                game.update(1 / 60);
+                if (game.frame === before) break; // no progress (recording over)
+            }
+            if (done() || game.frame >= limit) {
+                game.lastTime = performance.now();
+                game.fixedAccumulator = 0;
+                if (this.skipBtn) this.skipBtn.disabled = !!game.replayEnded;
+                return;
+            }
+            this.skipRaf = requestAnimationFrame(slice);
+        };
+        slice();
+    }
+
+    cancelSkip() {
+        if (this.skipRaf) cancelAnimationFrame(this.skipRaf);
+        this.skipRaf = null;
     }
 
     detach() {
+        this.cancelSkip();
         this.bar?.classList.add('hidden');
         clearInterval(this.progressTimer);
         if (this.keyHandler) window.removeEventListener('keydown', this.keyHandler);
         this.keyHandler = null;
+        this.offReplayEnded?.();
+        this.offReplayEnded = null;
+        this.skipBtn = null;
         this.game = null;
     }
 }

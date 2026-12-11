@@ -48,10 +48,19 @@ export const SCHEME_LIMITS = {
  * on the WeaponManager prototype (so createWeapons can call its own helper
  * methods) with no game attached (so no scheme overrides get applied).
  */
+let cachedWeaponDefs = null;
+
+/**
+ * The base weapon definitions (no scheme applied). Built once and shared:
+ * treat the result as read-only.
+ */
 export function bareWeaponDefs() {
-    const stub = Object.create(WeaponManager.prototype);
-    stub.game = null;
-    return stub.createWeapons();
+    if (!cachedWeaponDefs) {
+        const stub = Object.create(WeaponManager.prototype);
+        stub.game = null;
+        cachedWeaponDefs = stub.createWeapons();
+    }
+    return cachedWeaponDefs;
 }
 
 /**
@@ -109,9 +118,19 @@ export function defaultScheme() {
     };
 }
 
+/** A real number from a number or a numeric string; null otherwise. */
+function toNumber(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'string' && value.trim() !== '') {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+    return null; // null / '' / false / objects are "not set", not 0
+}
+
 function clampNum(value, [min, max], fallback) {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return fallback;
+    const n = toNumber(value);
+    if (n === null) return fallback;
     return Math.max(min, Math.min(max, n));
 }
 
@@ -132,8 +151,8 @@ export function sanitizeScheme(raw) {
         }
     }
     // -1 sentinels must survive clamping exactly
-    if (raw.suddenDeathTime === -1) scheme.suddenDeathTime = -1;
-    if (raw.mineDelay === -1) scheme.mineDelay = -1;
+    if (toNumber(raw.suddenDeathTime) === -1) scheme.suddenDeathTime = -1;
+    if (toNumber(raw.mineDelay) === -1) scheme.mineDelay = -1;
     scheme.artilleryMode = !!raw.artilleryMode;
 
     if (raw.weapons && typeof raw.weapons === 'object') {
@@ -142,7 +161,7 @@ export function sanitizeScheme(raw) {
             if (!ov || typeof ov !== 'object') continue;
             const entry = scheme.weapons[id];
             if (ov.ammo !== undefined) {
-                entry.ammo = ov.ammo === -1 ? -1 : Math.round(clampNum(ov.ammo, [0, 25], entry.ammo));
+                entry.ammo = toNumber(ov.ammo) === -1 ? -1 : Math.round(clampNum(ov.ammo, [0, 25], entry.ammo));
             }
             if (ov.delay !== undefined) {
                 entry.delay = Math.round(clampNum(ov.delay, [0, 10], entry.delay));
@@ -298,16 +317,23 @@ export function saveCustomScheme(scheme) {
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
     } catch (e) {
+        // Quota full / storage blocked: report it instead of pretending
         console.warn('Failed to save custom scheme:', e);
+        return null;
     }
     return clean;
 }
 
+/** Returns true if a saved scheme with that name existed and was removed. */
 export function deleteCustomScheme(name) {
-    const list = loadCustomSchemes().filter(s => s.name !== name);
+    const all = loadCustomSchemes();
+    const list = all.filter(s => s.name !== name);
+    if (list.length === all.length) return false;
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
     } catch (e) {
         console.warn('Failed to delete custom scheme:', e);
+        return false;
     }
+    return true;
 }

@@ -187,6 +187,10 @@ export class Game extends EventEmitter {
      * Start the game
      */
     async start() {
+        // A rematch/reset can call start() again while an earlier start is
+        // still awaiting its custom map: only the newest one may continue
+        const startToken = this._startToken = (this._startToken || 0) + 1;
+
         // Initialize audio (requires user interaction)
         this.audioManager.init();
         this.audioManager.resetTheme?.('battle');
@@ -258,6 +262,7 @@ export class Game extends EventEmitter {
         if (this.options.customMap) {
             // Load custom map from editor
             await this.loadCustomMap(this.options.customMap);
+            if (startToken !== this._startToken || this.destroyed) return;
         } else {
             // Same seed, same map — on every client and in every replay
             this.terrain.setSeededRandom(this.seededRandom);
@@ -419,7 +424,9 @@ export class Game extends EventEmitter {
             };
             img.onerror = () => {
                 console.error('Failed to load custom map image');
-                // Fall back to generated terrain
+                // Fall back to generated terrain — seeded like any other
+                // generated map so every client / replay builds the same one
+                this.terrain.setSeededRandom(this.seededRandom);
                 this.terrain.generate();
                 this.mapBounds = { topY: 0, bottomY: this.worldHeight, waterLevel: this.worldHeight - 60 };
                 resolve();
@@ -432,30 +439,16 @@ export class Game extends EventEmitter {
      * Rebuild the spatial grid with all entities
      */
     rebuildSpatialGrid() {
-        const entities = [];
-
-        // Add all koalas
+        // Only koalas are ever queried. ALL of them (alive and dead) go in so
+        // dead bodies can be flung by explosions — but exploded koalas are
+        // gone (only their gravestone remains).
+        const grid = this.spatialGrid;
+        grid.clear();
         for (const team of this.teams) {
             for (const koala of team.koalas) {
-                // Include ALL koalas (alive and dead) so dead bodies can be
-                // flung by explosions — but exploded koalas are gone (only
-                // their gravestone remains)
-                if (koala.vanished) continue;
-                entities.push(koala);
+                if (!koala.vanished) grid.insert(koala);
             }
         }
-
-        // Add all projectiles
-        for (const proj of this.projectiles) {
-            entities.push(proj);
-        }
-
-        // Add loot crates
-        for (const crate of this.lootManager.crates) {
-            entities.push(crate);
-        }
-
-        this.spatialGrid.rebuild(entities);
     }
 
     /**
@@ -468,7 +461,8 @@ export class Game extends EventEmitter {
         // Skip update on first frame to let requestAnimationFrame provide real time
         let deltaTime = 0;
         if (currentTime > 0 && this.lastTime > 0) {
-            deltaTime = (currentTime - this.lastTime) / 1000;
+            // rAF timestamps can run slightly behind performance.now()
+            deltaTime = Math.max(0, (currentTime - this.lastTime) / 1000);
         }
         this.lastTime = currentTime;
         this.lastLoopAt = currentTime; // tells the background timer we're alive
@@ -477,7 +471,8 @@ export class Game extends EventEmitter {
         if (this.fixedAccumulator === undefined) this.fixedAccumulator = 0;
         // Cap max catch-up time to 1.0s (60 frames) to preserve determinism during heavy lag spikes
         if (deltaTime > 1.0) deltaTime = 1.0;
-        this.fixedAccumulator += deltaTime * this.timeScale;
+        // Paused time isn't owed to the simulation (no burst on unpause)
+        this.fixedAccumulator = this.isPaused ? 0 : this.fixedAccumulator + deltaTime * this.timeScale;
         // Cap catch-up so a fast-forwarded replay can't stall the tab
         this.fixedAccumulator = Math.min(this.fixedAccumulator, FIXED_DT * 60 * this.timeScale);
 
@@ -527,7 +522,8 @@ export class Game extends EventEmitter {
             }
 
             // Log average every 60 frames
-            if (this.frameTimes.length === 60 && this.frameTimes.length % 60 === 0) {
+            this.perfFrameCount = (this.perfFrameCount || 0) + 1;
+            if (this.perfFrameCount % 60 === 0) {
                 const avg = this.frameTimes.reduce((a, b) => a + b, 0) / this.frameTimes.length;
                 const max = Math.max(...this.frameTimes);
                 log.debug(`📊 Avg: ${avg.toFixed(2)}ms (${(1000 / avg).toFixed(0)} FPS) | Max: ${max.toFixed(1)}ms`);
@@ -680,28 +676,31 @@ export class Game extends EventEmitter {
                     this.startTurn();
                 }
                 break;
+            // Each timed phase re-checks the phase after the clock ticks: a
+            // timeout ends the turn (phase 'damage'), and the phase update
+            // must not then run on and start a second end-of-turn.
             case 'aiming':
                 this.updateTurnTimer(dt);
-                this.updateAiming(dt);
+                if (this.phase === 'aiming') this.updateAiming(dt);
                 break;
             case 'firing':
                 this.updateTurnTimer(dt);
-                this.updateFiring(dt);
+                if (this.phase === 'firing') this.updateFiring(dt);
                 break;
             case 'armed':
                 // Aim is locked in; player can still fine-tune aim before firing
                 this.updateTurnTimer(dt);
-                this.updateAiming(dt);
+                if (this.phase === 'armed') this.updateAiming(dt);
                 break;
             case 'blowtorch':
                 this.updateTurnTimer(dt);
-                this.updateBlowtorch(dt);
+                if (this.phase === 'blowtorch') this.updateBlowtorch(dt);
                 break;
             case 'rope':
                 // Ninja rope: hook flight or swinging. The turn clock keeps
                 // ticking — roping eats your turn time like walking does.
                 this.updateTurnTimer(dt);
-                this.updateRope(dt);
+                if (this.phase === 'rope') this.updateRope(dt);
                 break;
             case 'drill':
                 this.updateDrill(dt);
@@ -713,6 +712,10 @@ export class Game extends EventEmitter {
                 // Handled by processDamage's delayed actions
                 break;
         }
+
+        // Fresh koala positions for this frame's blast/proximity queries
+        // (the phase update above may have moved the active koala)
+        this.rebuildSpatialGrid();
 
         // Kamikaze dash moves the koala through terrain until it detonates
         if (this.kamikazeState) {
@@ -844,14 +847,23 @@ export class Game extends EventEmitter {
      * Update delayed actions (processes in main loop with deltaTime)
      */
     updateDelayedActions(dt) {
-        for (let i = this.delayedActions.length - 1; i >= 0; i--) {
-            const action = this.delayedActions[i];
+        // Take due actions out of the list BEFORE running them: a callback may
+        // reset the game (replacing the list) or throw, and either must not
+        // leave a stale entry behind to run again.
+        const list = this.delayedActions;
+        let due = null;
+        for (let i = list.length - 1; i >= 0; i--) {
+            const action = list[i];
             action.delay -= dt;
-
             if (action.delay <= 0) {
-                action.callback();
-                this.delayedActions.splice(i, 1);
+                (due ||= []).push(action);
+                list.splice(i, 1);
             }
+        }
+        if (!due) return;
+        for (const action of due) {
+            if (this.delayedActions !== list) return; // reset() mid-dispatch
+            action.callback();
         }
     }
 
@@ -910,9 +922,7 @@ export class Game extends EventEmitter {
             this.dom.elements.powerBarContainer.classList.add('hidden');
             this.dom.elements.powerBarContainer.classList.remove('locked');
         }
-        if (this.dom.elements.powerFill) {
-            this.dom.elements.powerFill.style.width = '0%';
-        }
+        this.dom.setPowerFill(0);
     }
 
     /**
@@ -1018,23 +1028,15 @@ export class Game extends EventEmitter {
             return nearest;
         }
 
-        // Use spatial grid for O(1) lookup instead of O(n) iteration
-        const nearby = this.spatialGrid.getNearby(x, y, radius);
-
+        // Spatial grid lookup (koalas only), no per-call allocations
         let nearest = null;
         let minDist = radius;
-
-        for (let i = 0; i < nearby.length; i++) {
-            const entity = nearby[i];
-            // Only check koalas (not other entities)
-            if (entity.isAlive && entity.health !== undefined) {
-                const dist = Math.hypot(entity.x - x, entity.y - y);
-                if (dist < minDist) {
-                    minDist = dist;
-                    nearest = entity;
-                }
+        this.spatialGrid.forEachInRadius(x, y, radius, (entity, dist) => {
+            if (entity.isAlive && dist < minDist) {
+                minDist = dist;
+                nearest = entity;
             }
-        }
+        });
 
         return nearest;
     }
@@ -1176,6 +1178,8 @@ export class Game extends EventEmitter {
         log.debug(`🏳️ ${team.name} forfeits`);
         for (const koala of team.koalas) {
             if (koala.isAlive) {
+                // A forfeit is nobody's kill
+                koala.lastHitBy = null;
                 koala.health = 0;
                 koala.die();
                 this.createDeathEffect(koala);
@@ -1214,6 +1218,7 @@ export class Game extends EventEmitter {
     handleResize() {
         this.canvas.width = window.innerWidth;
         this.canvas.height = window.innerHeight;
+        if (this.inputManager) this.inputManager.canvasRect = null;
     }
 
     /**
@@ -1231,6 +1236,7 @@ export class Game extends EventEmitter {
         }
 
         // Clear all transient state
+        this.clearSuddenDeathBanner?.();
         clearTimeout(this.victoryDanceTimeout);
         this.victoryDance = null;
         this.teams = [];
@@ -1243,6 +1249,11 @@ export class Game extends EventEmitter {
         this.currentKoalaIndex = 0;
         this.isGameOver = false;
         this.isPaused = false;
+        this.replayEnded = false;
+        this.fixedAccumulator = 0;
+        if (this.renderer) this.renderer.renderWaterY = null; // rematch: no glide from the old level
+        this.homingTarget = null;
+        this.turnManager.reset();
         this.phase = 'waiting';
         this.turnTimer = this.turnTime;
         this.shotgunShotsRemaining = 0;
@@ -1278,6 +1289,7 @@ export class Game extends EventEmitter {
         }
 
         this.isGameOver = true; // Stops any in-flight gameLoop callback
+        this.destroyed = true;  // ...and any start() still awaiting a map
 
         // Stop music - each Game owns an AudioManager, so a leftover instance
         // would keep playing on top of the next game's music
@@ -1289,6 +1301,7 @@ export class Game extends EventEmitter {
         this.net?.destroy();
         this.inputManager.destroy();
         this.instantReplay?.destroy();
+        this.clearSuddenDeathBanner?.();
         clearTimeout(this.victoryDanceTimeout);
         this.victoryDance = null;
     }

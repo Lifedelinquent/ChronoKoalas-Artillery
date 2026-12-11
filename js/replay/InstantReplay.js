@@ -22,14 +22,26 @@ const SLOWMO_WINDOW = 18;       // frames either side of a blast
 
 const copy = (o) => Object.assign({}, o);
 
+/** Just what the renderer draws for a particle (fixed shape, no extras). */
+const copyParticle = (p) => ({
+    type: p.type, x: p.x, y: p.y, size: p.size, color: p.color, alpha: p.alpha,
+    radius: p.radius, maxRadius: p.maxRadius, text: p.text, time: p.time, lifetime: p.lifetime
+});
+
 export class InstantReplay {
     constructor(game) {
         this.game = game;
         this.recording = false;
         this.playing = false;
+        // Recording: a ring buffer of the last MAX_FRAMES frames (no O(n)
+        // shift() once full). `frames` is the linear copy used for playback.
+        this.ring = new Array(MAX_FRAMES);
+        this.ringStart = 0;
+        this.ringCount = 0;
         this.frames = [];
         this.pendingOps = [];
         this.baseCanvas = null;
+        this._baseView = null;
         this.turn = -1;
         this.aliveAtStart = null;
 
@@ -39,7 +51,8 @@ export class InstantReplay {
     }
 
     static isEnabledFor(game) {
-        return !game.options.headless && !game.net &&
+        // Not while watching a saved replay (that's already a recording)
+        return !game.options.headless && !game.net && !game.isReplay && !game.options.replay &&
             getSettings().instantReplay !== false;
     }
 
@@ -65,7 +78,7 @@ export class InstantReplay {
         ctx.clearRect(0, 0, src.width, src.height);
         ctx.drawImage(src, 0, 0);
 
-        this.frames = [];
+        this.clearRing();
         this.pendingOps = [];
         this.turn = g.turnManager.turnCounter;
         this.aliveAtStart = g.teams.flatMap(t => t.koalas.filter(k => k.isAlive));
@@ -80,7 +93,7 @@ export class InstantReplay {
         // A recording that ran into the next turn without a kill is stale
         if (g.turnManager.turnCounter !== this.turn) {
             this.recording = false;
-            this.frames = [];
+            this.clearRing();
             return;
         }
 
@@ -104,11 +117,11 @@ export class InstantReplay {
         }
 
         const cam = g.camera;
-        this.frames.push({
+        const frame = {
             koalas,
             current: koalaIndex.get(g.getCurrentKoala()) ?? -1,
             projectiles: g.projectiles.map(copy),
-            particles: g.particles.map(copy),
+            particles: g.particles.map(copyParticle),
             firePatches: g.firePatches.map(copy),
             oilDrums: g.oilDrums.map(copy),
             graves: g.graves.map(copy),
@@ -122,33 +135,55 @@ export class InstantReplay {
             wind: g.wind,
             weapon: g.weaponManager.currentWeapon,
             ops: this.pendingOps
-        });
+        };
         this.pendingOps = [];
 
-        // Ring buffer: fold the oldest frame's terrain edits into the base
-        if (this.frames.length > MAX_FRAMES) {
-            const old = this.frames.shift();
-            this.applyOps(this.baseTerrainView(), old.ops);
+        if (this.ringCount < MAX_FRAMES) {
+            this.ring[(this.ringStart + this.ringCount) % MAX_FRAMES] = frame;
+            this.ringCount++;
+        } else {
+            // Full: the oldest frame's terrain edits fold into the base
+            const old = this.ring[this.ringStart];
+            if (old.ops.length) this.applyOps(this.baseTerrainView(), old.ops);
+            this.ring[this.ringStart] = frame;
+            this.ringStart = (this.ringStart + 1) % MAX_FRAMES;
         }
+    }
+
+    clearRing() {
+        this.ring.fill(undefined);
+        this.ringStart = 0;
+        this.ringCount = 0;
+        this.frames = [];
+    }
+
+    /** Recorded frames, oldest first. */
+    ringToArray() {
+        const out = new Array(this.ringCount);
+        for (let i = 0; i < this.ringCount; i++) out[i] = this.ring[(this.ringStart + i) % MAX_FRAMES];
+        return out;
     }
 
     /** Should the turn that just finished be replayed? */
     shouldPlay() {
         if (!this.recording || this.playing) return false;
-        if (this.frames.length < MIN_FRAMES) return false;
+        if (this.ringCount < MIN_FRAMES) return false;
         return this.aliveAtStart.some(k => !k.isAlive);
     }
 
     /** Stop recording (turn over) without playing. */
     discard() {
         this.recording = false;
-        this.frames = [];
+        this.clearRing();
     }
 
     // -------------------------------------------------------------- playback
 
     baseTerrainView() {
-        return this.makeTerrainView(this.baseCanvas);
+        if (!this._baseView || this._baseView.canvas !== this.baseCanvas) {
+            this._baseView = this.makeTerrainView(this.baseCanvas);
+        }
+        return this._baseView;
     }
 
     /** A Terrain-shaped object over `canvas` that draws edits but has no mask. */
@@ -180,6 +215,10 @@ export class InstantReplay {
      */
     play(onDone) {
         this.recording = false;
+        this.frames = this.ringToArray();
+        this.ring.fill(undefined);
+        this.ringCount = 0;
+        this.ringStart = 0;
         this.playing = true;
         this.onDone = onDone;
         this.cursor = 0;
@@ -204,6 +243,10 @@ export class InstantReplay {
         // Any key or click skips
         this.skipHandler = (e) => {
             if (e.type === 'keydown' && ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+            // The skipping key/click is consumed here: it must not also
+            // fire / jump / select in the turn that starts next
+            e.stopPropagation();
+            e.preventDefault();
             this.finish();
         };
         // Deferred so the click that ended the turn doesn't skip instantly
@@ -329,6 +372,8 @@ export class InstantReplay {
         if (!this.playing) return;
         this.playing = false;
         this.frames = [];
+        // Release the playback canvas's backing store right away
+        if (this.view?.canvas) { this.view.canvas.width = 0; this.view.canvas.height = 0; }
         this.view = null;
         window.removeEventListener('keydown', this.skipHandler, true);
         window.removeEventListener('pointerdown', this.skipHandler, true);
@@ -344,7 +389,12 @@ export class InstantReplay {
         }
         this.playing = false;
         this.recording = false;
-        this.frames = [];
+        this.clearRing();
+        if (this.view?.canvas) { this.view.canvas.width = 0; this.view.canvas.height = 0; }
+        this.view = null;
+        if (this.baseCanvas) { this.baseCanvas.width = 0; this.baseCanvas.height = 0; }
+        this.baseCanvas = null;
+        this._baseView = null;
         this.game.terrain.onModify = null;
     }
 }

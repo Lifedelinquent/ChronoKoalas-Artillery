@@ -18,7 +18,10 @@
 import { log } from '../utils/Logger.js';
 
 export const REPLAY_FORMAT = 'koala-replay';
-export const REPLAY_VERSION = 1;
+// 2: December 2026 bug-fix pass changed the simulation (gun gravity, pooled
+// projectiles, physics landings, AI search, ...): version-1 recordings would
+// play out differently, so they're refused instead of shown wrong.
+export const REPLAY_VERSION = 2;
 
 // Compact command encoding: [frame, code, ...args]
 const ENCODE = {
@@ -121,50 +124,113 @@ export class ReplayPlayer {
 
 /** Validate an imported replay file. Returns an error string or null. */
 export function validateReplay(data) {
-    if (!data || data.format !== REPLAY_FORMAT) return 'Not a Koala Artillery replay file.';
+    if (!data || typeof data !== 'object' || data.format !== REPLAY_FORMAT) return 'Not a Koala Artillery replay file.';
+    if (!Number.isInteger(data.version) || data.version < 1) return 'Replay file is damaged.';
     if (data.version > REPLAY_VERSION) return 'This replay was made by a newer version of the game.';
-    if (!Array.isArray(data.events) || typeof data.seed !== 'number') return 'Replay file is damaged.';
+    if (data.version < REPLAY_VERSION) return 'This replay was made by an older version of the game and can no longer be played back.';
+    if (typeof data.id !== 'string' || !data.id) return 'Replay file is damaged.';
+    if (!Number.isFinite(data.seed)) return 'Replay file is damaged.';
+    if (!Array.isArray(data.events)) return 'Replay file is damaged.';
+    for (const e of data.events) {
+        if (!Array.isArray(e) || !Number.isInteger(e[0]) || e[0] < 0 || typeof e[1] !== 'string') {
+            return 'Replay file is damaged.';
+        }
+    }
+    if (data.frames !== undefined && !Number.isFinite(data.frames)) return 'Replay file is damaged.';
     return null;
+}
+
+/** The small part of a replay the list shows (no event payload). */
+function replayMeta(r) {
+    return {
+        id: r.id,
+        title: r.title,
+        teams: (r.teams || []).map(t => ({ name: t.name, color: t.color })),
+        result: r.result ? { winner: r.result.winner ? { name: r.result.winner.name } : null } : null,
+        createdAt: r.createdAt,
+        frames: r.frames,
+        version: r.version,
+        pinned: !!r.pinned
+    };
 }
 
 /**
  * IndexedDB storage for saved replays. Separate database from the maps so
- * neither schema has to migrate for the other.
+ * neither schema has to migrate for the other. Full replays live in
+ * 'replays'; a small 'meta' record per replay feeds the list, so browsing
+ * and pruning never load every event log.
  */
 export class ReplayStore {
     static DB_NAME = 'koala_artillery_replays';
     static STORE = 'replays';
+    static META = 'meta';
     static MAX_SAVED = 30;   // oldest auto-saved replays are pruned past this
     static _db = null;
 
     static _open() {
         if (this._db) return Promise.resolve(this._db);
         return new Promise((resolve, reject) => {
-            const req = indexedDB.open(this.DB_NAME, 1);
+            let req;
+            try {
+                req = indexedDB.open(this.DB_NAME, 2);
+            } catch (e) {
+                reject(e); // restricted contexts (private mode, sandboxed frames)
+                return;
+            }
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
+                const tx = e.target.transaction;
                 if (!db.objectStoreNames.contains(this.STORE)) {
                     db.createObjectStore(this.STORE, { keyPath: 'id' });
                 }
+                if (!db.objectStoreNames.contains(this.META)) {
+                    const meta = db.createObjectStore(this.META, { keyPath: 'id' });
+                    // v1 → v2: index the replays that already exist
+                    tx.objectStore(this.STORE).openCursor().onsuccess = (ev) => {
+                        const cur = ev.target.result;
+                        if (!cur) return;
+                        meta.put(replayMeta(cur.value));
+                        cur.continue();
+                    };
+                }
             };
-            req.onsuccess = (e) => { this._db = e.target.result; resolve(this._db); };
+            req.onsuccess = (e) => {
+                const db = e.target.result;
+                // A closed / superseded connection must not be reused
+                db.onclose = () => { if (this._db === db) this._db = null; };
+                db.onversionchange = () => { db.close(); if (this._db === db) this._db = null; };
+                this._db = db;
+                resolve(db);
+            };
             req.onerror = (e) => reject(e.target.error);
+            req.onblocked = () => reject(new Error('Replay database is blocked by another tab'));
         });
     }
 
-    static async _tx(mode, fn) {
+    static async _tx(stores, mode, fn) {
         const db = await this._open();
         return new Promise((resolve, reject) => {
-            const tx = db.transaction(this.STORE, mode);
-            const result = fn(tx.objectStore(this.STORE));
+            let tx;
+            try {
+                tx = db.transaction(stores, mode);
+            } catch (e) {
+                this._db = null; // connection went away under us
+                reject(e);
+                return;
+            }
+            const result = fn(tx);
             tx.oncomplete = () => resolve(result?.result ?? result);
             tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = (e) => reject(e.target.error || new Error('Transaction aborted'));
         });
     }
 
     static async save(replay) {
         try {
-            await this._tx('readwrite', store => store.put(replay));
+            await this._tx([this.STORE, this.META], 'readwrite', tx => {
+                tx.objectStore(this.STORE).put(replay);
+                tx.objectStore(this.META).put(replayMeta(replay));
+            });
             await this.prune();
             log.debug('🎬 Replay saved:', replay.id);
         } catch (e) {
@@ -172,10 +238,10 @@ export class ReplayStore {
         }
     }
 
-    /** Newest first. Each entry is the full replay object. */
+    /** Newest first. Each entry is the replay's metadata (see get()). */
     static async list() {
         try {
-            const all = await this._tx('readonly', store => store.getAll());
+            const all = await this._tx(this.META, 'readonly', tx => tx.objectStore(this.META).getAll());
             return (all || []).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         } catch (e) {
             console.warn('Failed to list replays:', e);
@@ -183,9 +249,45 @@ export class ReplayStore {
         }
     }
 
-    static async remove(id) {
+    /** The full replay (events included), or null. */
+    static async get(id) {
         try {
-            await this._tx('readwrite', store => store.delete(id));
+            return (await this._tx(this.STORE, 'readonly', tx => tx.objectStore(this.STORE).get(id))) || null;
+        } catch (e) {
+            console.warn('Failed to load replay:', e);
+            return null;
+        }
+    }
+
+    static async setPinned(id, pinned) {
+        try {
+            await this._tx([this.STORE, this.META], 'readwrite', tx => {
+                for (const name of [this.STORE, this.META]) {
+                    const store = tx.objectStore(name);
+                    const req = store.get(id);
+                    req.onsuccess = () => {
+                        if (req.result) store.put({ ...req.result, pinned: !!pinned });
+                    };
+                }
+            });
+        } catch (e) {
+            console.warn('Failed to pin replay:', e);
+        }
+    }
+
+    static async remove(id) {
+        await this.removeMany([id]);
+    }
+
+    static async removeMany(ids) {
+        if (ids.length === 0) return;
+        try {
+            await this._tx([this.STORE, this.META], 'readwrite', tx => {
+                for (const id of ids) {
+                    tx.objectStore(this.STORE).delete(id);
+                    tx.objectStore(this.META).delete(id);
+                }
+            });
         } catch (e) {
             console.warn('Failed to delete replay:', e);
         }
@@ -194,9 +296,8 @@ export class ReplayStore {
     static async prune() {
         const all = await this.list();
         const unpinned = all.filter(r => !r.pinned);
-        for (const r of unpinned.slice(this.MAX_SAVED)) {
-            await this.remove(r.id);
-        }
+        // One transaction for the whole batch
+        await this.removeMany(unpinned.slice(this.MAX_SAVED).map(r => r.id));
     }
 
     /** Download a replay as a .koalareplay file. */
@@ -210,6 +311,7 @@ export class ReplayStore {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        // Revoking right away can cancel the download in Firefox/Safari
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
 }

@@ -186,6 +186,8 @@ export const SpawnSystem = {
 
                     spawnedPositions.push(pos);
                     const koala = new Koala(pos.x, pos.y, team);
+                    // Stable per-team index (animation state is keyed by it)
+                    koala.slotIndex = i;
                     koala.name = uniqueName(config.style?.koalaNames?.[i] || this.getKoalaName(teamIndex, i));
 
                     // Match statistics observe every hit and death
@@ -280,7 +282,10 @@ export const SpawnSystem = {
             // Marker is in a valid spot - use it directly
             // (or apply small jitter if reusing same marker)
             if (addJitter) {
-                x += (rand() - 0.5) * 50;
+                // Draw unconditionally (stream stays aligned), but only
+                // keep the nudge if the jittered spot is still valid
+                const jx = x + (rand() - 0.5) * 50;
+                if (this.isValidSpawnPoint(jx, y)) x = jx;
             }
             return { x, y };
         }
@@ -407,8 +412,12 @@ export const SpawnSystem = {
             orderedPoints = near.concat(far);
         }
 
-        // 4. Try to find a point that satisfies distance and Line-of-Sight requirements
+        // 4. Try to find a point that satisfies distance and Line-of-Sight
+        // requirements. LOS raymarches are the costly part: cap them, and
+        // fall through to the relaxed pass once the budget is spent.
+        let losBudget = 400;
         for (const point of orderedPoints) {
+            if (losBudget <= 0) break;
             let invalidSpot = false;
             for (const pos of existingPositions) {
                 const dist = Math.hypot(point.x - pos.x, point.y - pos.y);
@@ -422,6 +431,7 @@ export const SpawnSystem = {
                 // Check Line-of-Sight (separation by terrain)
                 // If they are relatively close, they should be separated by a wall
                 if (dist < 450) {
+                    losBudget--;
                     const hasLOS = this.terrain.lineOfSight(point.x, point.y - 15, pos.x, pos.y - 15);
                     if (hasLOS) {
                         invalidSpot = true;

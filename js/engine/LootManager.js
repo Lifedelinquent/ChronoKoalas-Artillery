@@ -169,17 +169,18 @@ export class LootManager {
         crate.collected = true; // update() splices collected crates
 
         // Wood splinters tinted like the box
+        // (cosmetic: Math.random, never the seeded loot stream)
         const boxColors = { health: '#d32f2f', utility: '#1e5f8e', weapon: '#8B4513' };
         for (let i = 0; i < 10; i++) {
             this.game.addParticle({
                 type: 'debris',
                 x: crate.x,
                 y: crate.y,
-                vx: (this.random() - 0.5) * 260,
-                vy: -this.random() * 220 - 40,
-                color: this.random() > 0.4 ? (boxColors[crate.category] || boxColors.weapon) : '#5a3a1a',
-                size: 2 + this.random() * 3,
-                lifetime: 0.7 + this.random() * 0.5,
+                vx: (Math.random() - 0.5) * 260,
+                vy: -Math.random() * 220 - 40,
+                color: Math.random() > 0.4 ? (boxColors[crate.category] || boxColors.weapon) : '#5a3a1a',
+                size: 2 + Math.random() * 3,
+                lifetime: 0.7 + Math.random() * 0.5,
                 time: 0
             });
         }
@@ -262,8 +263,9 @@ export class LootManager {
             // Find ground Y using terrain raycast
             const groundY = this.game.terrain.findGroundY(x);
 
-            if (groundY === null || groundY < 50 || groundY > this.game.worldHeight - 100) {
-                continue; // Invalid position
+            if (groundY === null || groundY < 50 || groundY > this.game.worldHeight - 100 ||
+                groundY >= (this.game.waterLevel ?? Infinity) - 20) {
+                continue; // Invalid position (no ground, or under the water)
             }
 
             // Check not too close to any koala
@@ -319,7 +321,7 @@ export class LootManager {
             collected: false,
             glowColor: this.rarityColors[item.rarity],
             rarity: item.rarity,
-            bobOffset: this.random() * Math.PI * 2, // For idle animation
+            bobOffset: Math.random() * Math.PI * 2, // For idle animation (cosmetic)
             lifetime: 0
         };
 
@@ -376,22 +378,25 @@ export class LootManager {
                 }
             }
 
+            // Sank into the water (dropped over the sea, or the ground under
+            // it was blown away): gone, so it can't block future drops
+            if (!crate.collected && crate.y > (this.game.waterLevel ?? Infinity)) {
+                crate.collected = true;
+                this.game.createSplash?.(crate.x, this.game.waterLevel);
+            }
+
             // Check collection by any koala using spatial grid
             if (!crate.falling && !crate.collected) {
                 const collectionRadius = 30;
-                const nearbyEntities = this.game.spatialGrid.queryRadius(crate.x, crate.y, collectionRadius);
-
-                for (const { entity } of nearbyEntities) {
-                    // Only process koalas (they have isAlive property)
-                    if (!entity.isAlive || entity.isAlive === undefined) continue;
-
-                    const koala = entity;
-                    // Find which team this koala belongs to
-                    const team = this.game.teams.find(t => t.koalas.includes(koala));
-                    if (team) {
-                        this.collectCrate(crate, koala, team);
-                        break;
-                    }
+                let collector = null;
+                this.game.spatialGrid.forEachInRadius(crate.x, crate.y, collectionRadius, entity => {
+                    // A koala already at 0 HP / mid-death can't grab it
+                    if (entity.isAlive && entity.health > 0 && !entity.isDying) { collector = entity; return true; }
+                    return false;
+                });
+                if (collector) {
+                    const team = collector.team || this.game.teams.find(t => t.koalas.includes(collector));
+                    if (team) this.collectCrate(crate, collector, team);
                 }
             }
 
@@ -469,12 +474,12 @@ export class LootManager {
                 type: 'spark',
                 x: crate.x,
                 y: crate.y,
-                vx: (this.random() - 0.5) * 200,
-                vy: (this.random() - 0.5) * 200 - 50,
+                vx: (Math.random() - 0.5) * 200,
+                vy: (Math.random() - 0.5) * 200 - 50,
                 color: crate.glowColor,
-                lifetime: 0.5 + this.random() * 0.5,
-                age: 0,
-                size: 3 + this.random() * 3
+                lifetime: 0.5 + Math.random() * 0.5,
+                time: 0,
+                size: 3 + Math.random() * 3
             });
         }
     }
@@ -482,8 +487,11 @@ export class LootManager {
     /**
      * Render all crates
      */
-    render(ctx) {
+    render(ctx, view = null) {
         for (const crate of this.crates) {
+            // Off-screen crates (with parachute headroom) aren't drawn
+            if (view && (crate.x < view.left - 40 || crate.x > view.right + 40 ||
+                crate.y < view.top - 80 || crate.y > view.bottom + 40)) continue;
             this.renderCrate(ctx, crate);
         }
     }
@@ -500,10 +508,6 @@ export class LootManager {
 
         ctx.save();
         ctx.translate(x, y + bobY);
-
-        // Glow effect
-        ctx.shadowColor = crate.glowColor;
-        ctx.shadowBlur = 15 + Math.sin(crate.lifetime * 4) * 5;
 
         // Parachute (if falling)
         if (crate.parachuteOpen && crate.falling) {
@@ -529,7 +533,12 @@ export class LootManager {
         const size = 24;
         const boxColors = { health: '#d32f2f', utility: '#1e5f8e', weapon: '#8B4513' };
         ctx.fillStyle = boxColors[crate.category] || boxColors.weapon;
+        // Glow: blurred shadow on the box fill only (shadowBlur on every
+        // draw call of the crate was the expensive part)
+        ctx.shadowColor = crate.glowColor;
+        ctx.shadowBlur = 15 + Math.sin(crate.lifetime * 4) * 5;
         ctx.fillRect(-size / 2, -size / 2, size, size);
+        ctx.shadowBlur = 0;
 
         // Crate border
         ctx.strokeStyle = '#000';

@@ -471,6 +471,9 @@ export class WeaponManager {
                 targetted: true,
                 missiles: 5,
                 dropsMines: true,
+                // The dropped mines arm on the ground; touching one is not a hit
+                noContactExplosion: true,
+                directDamage: 0,
                 ammo: 0 // crate-only
             },
             armageddon: {
@@ -732,10 +735,7 @@ export class WeaponManager {
             this.power = Math.min(this.maxPower, this.power + this.chargeSpeed * dt);
 
             // Update power bar UI using cached element
-            const fill = this.game.dom.elements.powerFill;
-            if (fill) {
-                fill.style.width = this.power + '%';
-            }
+            this.game.dom.setPowerFill(this.power);
         }
     }
 
@@ -790,76 +790,28 @@ export class WeaponManager {
         // the shared stream (see Game.getProjectileEffectRand).
         const effectSeed = Math.floor(rand() * 0xFFFFFFFF);
 
-        // Try to get from pool first
-        let projectile = this.game.getProjectileFromPool();
+        const opts = {
+            x,
+            y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            type: weapon.type,
+            weapon: weapon,
+            timer: projectileTimer,
+            timerStartsOnThrow: weapon.timerStartsOnThrow || false,
+            gravityMultiplier: weapon.gravity ?? 1,
+            affectedByWind: weapon.affectedByWind !== false,
+            bounces: weapon.bounces || false,
+            bounciness: weapon.bounciness || 0.5,
+            triggeredByProximity: weapon.triggeredByProximity || false,
+            isDud,
+            effectSeed
+        };
 
-        if (projectile) {
-            // Reuse pooled projectile - reinitialize properties
-            projectile.x = x;
-            projectile.y = y;
-            projectile.vx = Math.cos(angle) * speed;
-            projectile.vy = Math.sin(angle) * speed;
-            projectile.type = weapon.type;
-            projectile.weapon = weapon;
-            projectile.rotation = Math.atan2(projectile.vy, projectile.vx);
-            projectile.gravityMultiplier = weapon.gravity ?? 1;
-            projectile.affectedByWind = weapon.affectedByWind !== false;
-            projectile.bounces = weapon.bounces || false;
-            projectile.bounciness = weapon.bounciness || 0.5;
-            projectile.timer = projectileTimer;
-            projectile.timerStartsOnThrow = weapon.timerStartsOnThrow || false;
-            projectile.timerStarted = weapon.timerStartsOnThrow || false;
-            projectile.timeOnGround = 0;
-            projectile.bounceCount = 0;
-            projectile.triggeredByProximity = weapon.triggeredByProximity || false;
-            projectile.isTriggered = false;
-            projectile.triggerTimer = 0;
-            projectile.triggerDelay = weapon.triggerDelay ?? 3.0;
-            projectile.isDud = isDud;
-            projectile.dudActivated = false;
-            projectile.effectSeed = effectSeed;
-            projectile._effectRand = null;
-            projectile.explodesOnSettle = weapon.explodesOnSettle || false;
-            projectile.settleVelocityThreshold = weapon.settleVelocityThreshold || 100;
-            projectile.settleTime = 0;
-            projectile.settleRequiredTime = 0.3;
-            projectile.hasTouchedTerrain = false;
-            projectile.stationary = false;
-            projectile.destroyed = false;
-            projectile.shooter = null;
-
-            // Reset gun/walker/homing properties so they don't persist
-            projectile.isPellet = undefined;
-            projectile.maxRange = undefined;
-            projectile.startX = undefined;
-            projectile.startY = undefined;
-            projectile.isWalker = weapon.isWalker || false;
-            projectile.walkDir = 0;
-            projectile.homingTarget = null;
-            projectile.homingDelay = 0;
-            projectile.homingFuel = 0;
-        } else {
-            projectile = new Projectile({
-                x,
-                y,
-                vx: Math.cos(angle) * speed,
-                vy: Math.sin(angle) * speed,
-                type: weapon.type,
-                weapon: weapon,
-                timer: projectileTimer,
-                timerStartsOnThrow: weapon.timerStartsOnThrow || false,
-                gravityMultiplier: weapon.gravity ?? 1,
-                affectedByWind: weapon.affectedByWind !== false,
-                bounces: weapon.bounces || false,
-                bounciness: weapon.bounciness || 0.5,
-                triggeredByProximity: weapon.triggeredByProximity || false,
-                isDud: isDud
-            });
-            projectile.isDud = isDud;
-            projectile.isWalker = weapon.isWalker || false;
-            projectile.effectSeed = effectSeed;
-            projectile._effectRand = null;
-        }
+        // Reuse a pooled projectile when there is one; reset() reinitialises
+        // every field so nothing from its previous life carries over
+        const pooled = this.game.getProjectileFromPool();
+        const projectile = pooled ? pooled.reset(opts) : new Projectile(opts);
 
         return projectile;
     }

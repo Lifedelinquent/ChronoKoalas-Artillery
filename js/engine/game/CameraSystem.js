@@ -148,8 +148,15 @@ export const CameraSystem = {
         // Clamp to world bounds (account for zoom)
         const viewWidth = this.canvas.width / camera.zoom;
         const viewHeight = this.canvas.height / camera.zoom;
-        camera.x = Math.max(0, Math.min(this.worldWidth - viewWidth, camera.x));
-        camera.y = Math.max(0, Math.min(this.worldHeight - viewHeight, camera.y));
+        // When the view is bigger than the world (zoomed far out on a
+        // small screen... or a big one), centre the world instead of
+        // pinning it to the top-left corner
+        camera.x = viewWidth >= this.worldWidth
+            ? (this.worldWidth - viewWidth) / 2
+            : Math.max(0, Math.min(this.worldWidth - viewWidth, camera.x));
+        camera.y = viewHeight >= this.worldHeight
+            ? (this.worldHeight - viewHeight) / 2
+            : Math.max(0, Math.min(this.worldHeight - viewHeight, camera.y));
     },
 
     /**

@@ -19,7 +19,8 @@ export class MapEditor {
         this.terrainCanvas = document.createElement('canvas');
         this.terrainCanvas.width = this.worldWidth;
         this.terrainCanvas.height = this.worldHeight;
-        this.terrainCtx = this.terrainCanvas.getContext('2d');
+        // Read back for every undo snapshot: keep it CPU-side
+        this.terrainCtx = this.terrainCanvas.getContext('2d', { willReadFrequently: true });
 
         // Camera/viewport
         this.camera = {
@@ -65,10 +66,10 @@ export class MapEditor {
             team2: []
         };
 
-        // Undo history
+        // Undo history: { image: full-map ImageData (~11.5 MB), spawns }
         this.history = [];
         this.historyIndex = -1;
-        this.maxHistory = 20;
+        this.maxHistory = 10;
 
         // Grid
         this.showGrid = false;
@@ -95,8 +96,11 @@ export class MapEditor {
             '#f5deb3'  // Wheat/beige
         ];
 
-        // Animation
+        // Animation: frames are only drawn when something changed
         this.animationId = null;
+        this.dirty = true;
+        this.initialized = false;
+        this.listening = false;
 
         // Bind methods
         this.handleMouseMove = this.handleMouseMove.bind(this);
@@ -106,25 +110,76 @@ export class MapEditor {
         this.handleKeyDown = this.handleKeyDown.bind(this);
         this.handleResize = this.handleResize.bind(this);
         this.render = this.render.bind(this);
+        this.handleContextMenu = (e) => e.preventDefault();
+        // Any input on the editor (canvas or sidebar) may change what's drawn
+        this.markDirty = () => { this.dirty = true; };
+    }
+
+    /** Attach input listeners and run the render loop. */
+    attachListeners() {
+        if (this.listening) return;
+        this.listening = true;
+        window.addEventListener('resize', this.handleResize);
+        this.canvas.addEventListener('mousemove', this.handleMouseMove);
+        this.canvas.addEventListener('mousedown', this.handleMouseDown);
+        // On window: a button released outside the canvas still ends the stroke
+        window.addEventListener('mouseup', this.handleMouseUp);
+        this.canvas.addEventListener('wheel', this.handleWheel);
+        this.canvas.addEventListener('contextmenu', this.handleContextMenu);
+        window.addEventListener('keydown', this.handleKeyDown);
+        const screen = document.getElementById('editor-screen');
+        this.dirtyRoot = screen || this.canvas;
+        for (const type of ['pointerdown', 'pointerup', 'input', 'change', 'click', 'keyup']) {
+            this.dirtyRoot.addEventListener(type, this.markDirty, true);
+        }
+        this.dirty = true;
+        if (!this.animationId) this.animationId = requestAnimationFrame(this.render);
+    }
+
+    detachListeners() {
+        if (this.animationId) cancelAnimationFrame(this.animationId);
+        this.animationId = null;
+        if (!this.listening) return;
+        this.listening = false;
+        window.removeEventListener('resize', this.handleResize);
+        this.canvas.removeEventListener('mousemove', this.handleMouseMove);
+        this.canvas.removeEventListener('mousedown', this.handleMouseDown);
+        window.removeEventListener('mouseup', this.handleMouseUp);
+        this.canvas.removeEventListener('wheel', this.handleWheel);
+        this.canvas.removeEventListener('contextmenu', this.handleContextMenu);
+        window.removeEventListener('keydown', this.handleKeyDown);
+        for (const type of ['pointerdown', 'pointerup', 'input', 'change', 'click', 'keyup']) {
+            this.dirtyRoot?.removeEventListener(type, this.markDirty, true);
+        }
+        this.mouse.down = false;
+        this.mouse.rightDown = false;
+        this.isDrawing = false;
+    }
+
+    /** Test play: step away from the editor without losing the map. */
+    suspend() {
+        this.detachListeners();
+    }
+
+    /** Back from test play: pick up exactly where we left off. */
+    resume() {
+        this.handleResize();
+        this.attachListeners();
     }
 
     /**
      * Initialize the editor
      */
     init() {
+        // Reopened after a test play: keep the map being edited
+        if (this.initialized) {
+            this.resume();
+            return;
+        }
+        this.initialized = true;
+
         // Setup canvas size
         this.handleResize();
-        window.addEventListener('resize', this.handleResize);
-
-        // Mouse events
-        this.canvas.addEventListener('mousemove', this.handleMouseMove);
-        this.canvas.addEventListener('mousedown', this.handleMouseDown);
-        this.canvas.addEventListener('mouseup', this.handleMouseUp);
-        this.canvas.addEventListener('wheel', this.handleWheel);
-        this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-
-        // Keyboard events
-        window.addEventListener('keydown', this.handleKeyDown);
 
         // Wire up the HTML sidebar controls
         this.setupDOM();
@@ -135,8 +190,8 @@ export class MapEditor {
         // Save initial state
         this.saveToHistory();
 
-        // Start render loop
-        this.animationId = requestAnimationFrame(this.render);
+        // Input + render loop
+        this.attachListeners();
 
         log.debug('🗺️ Map Editor initialized');
     }
@@ -225,31 +280,32 @@ export class MapEditor {
     handleResize() {
         this.canvas.width = window.innerWidth;
         this.canvas.height = window.innerHeight;
+        this.canvasRect = null;
+        this._waterGrad = null; // gradients belong to the (reset) context state
+        this.dirty = true;
+    }
+
+    /** Cached canvas rect (getBoundingClientRect forces a layout). */
+    getCanvasRect() {
+        if (!this.canvasRect) this.canvasRect = this.canvas.getBoundingClientRect();
+        return this.canvasRect;
     }
 
     /**
      * Clear terrain to empty
      */
     clearTerrain() {
+        // Terrain is transparent where there's air (the sky is drawn by render)
         this.terrainCtx.clearRect(0, 0, this.worldWidth, this.worldHeight);
-
-        // Draw sky gradient background (visual only, not solid)
-        const gradient = this.terrainCtx.createLinearGradient(0, 0, 0, this.worldHeight);
-        gradient.addColorStop(0, '#1a1a2e');
-        gradient.addColorStop(0.5, '#16213e');
-        gradient.addColorStop(1, '#0f3460');
-        this.terrainCtx.fillStyle = gradient;
-        this.terrainCtx.fillRect(0, 0, this.worldWidth, this.worldHeight);
-
-        // Clear terrain data (make it transparent for actual terrain)
-        this.terrainCtx.clearRect(0, 0, this.worldWidth, this.worldHeight);
+        this.dirty = true;
     }
 
     /**
      * Handle mouse movement
      */
     handleMouseMove(e) {
-        const rect = this.canvas.getBoundingClientRect();
+        this.dirty = true;
+        const rect = this.getCanvasRect();
         const screenX = e.clientX - rect.left;
         const screenY = e.clientY - rect.top;
 
@@ -280,7 +336,8 @@ export class MapEditor {
      * Handle mouse down
      */
     handleMouseDown(e) {
-        const rect = this.canvas.getBoundingClientRect();
+        this.dirty = true;
+        const rect = this.getCanvasRect();
         const screenX = e.clientX - rect.left;
         const screenY = e.clientY - rect.top;
 
@@ -291,7 +348,9 @@ export class MapEditor {
 
         if (e.button === 0) { // Left click
             this.mouse.down = true;
-            this.isDrawing = true;
+            // Spawn placement snapshots right away; it isn't a stroke, so
+            // mouseup mustn't snapshot it a second time
+            this.isDrawing = this.currentTool !== 'spawn1' && this.currentTool !== 'spawn2';
 
             // Seed the stroke origin so the first interpolated segment starts here
             this.lastMouse.x = this.mouse.x;
@@ -332,6 +391,7 @@ export class MapEditor {
      * Handle mouse up
      */
     handleMouseUp(e) {
+        this.dirty = true;
         if (e.button === 0) {
             this.mouse.down = false;
             if (this.isDrawing) {
@@ -362,19 +422,26 @@ export class MapEditor {
         const oldZoom = this.camera.zoom;
         this.camera.zoom = Math.max(0.25, Math.min(2, this.camera.zoom + direction * zoomSpeed));
 
-        // Zoom towards mouse position
+        // Zoom towards mouse position: the world point under the cursor
+        // stays under the cursor (its screen offset is preserved)
         if (this.camera.zoom !== oldZoom) {
-            const zoomRatio = this.camera.zoom / oldZoom;
-            this.camera.x = this.mouse.x - (this.mouse.x - this.camera.x) * zoomRatio;
-            this.camera.y = this.mouse.y - (this.mouse.y - this.camera.y) * zoomRatio;
+            const rect = this.getCanvasRect();
+            const sx = e.clientX - rect.left;
+            const sy = e.clientY - rect.top;
+            const worldX = sx / oldZoom + this.camera.x;
+            const worldY = sy / oldZoom + this.camera.y;
+            this.camera.x = worldX - sx / this.camera.zoom;
+            this.camera.y = worldY - sy / this.camera.zoom;
             this.clampCamera();
         }
+        this.dirty = true;
     }
 
     /**
      * Handle keyboard input
      */
     handleKeyDown(e) {
+        this.dirty = true;
         // Ignore shortcuts while typing in a form control (e.g. the brush slider)
         if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
 
@@ -423,8 +490,14 @@ export class MapEditor {
         // Allow panning beyond map edges by this margin
         const margin = 400;
 
-        this.camera.x = Math.max(-margin, Math.min(this.worldWidth - viewWidth + margin, this.camera.x));
-        this.camera.y = Math.max(-margin, Math.min(this.worldHeight - viewHeight + margin, this.camera.y));
+        // Zoomed out past the whole map (+ margins): centre it instead of
+        // letting min > max pin the view to one corner
+        const clampAxis = (pos, world, view) => {
+            const min = -margin, max = world - view + margin;
+            return min > max ? (world - view) / 2 : Math.max(min, Math.min(max, pos));
+        };
+        this.camera.x = clampAxis(this.camera.x, this.worldWidth, viewWidth);
+        this.camera.y = clampAxis(this.camera.y, this.worldHeight, viewHeight);
     }
 
     /**
@@ -510,58 +583,65 @@ export class MapEditor {
     /**
      * Add texture to a shape
      */
-    addShapeTexture(left, top, width, height, shapeType) {
+    /** A few fixed shades of the terrain colour, for batched speckles. */
+    speckleShades(baseColor) {
+        this._shadeCache = this._shadeCache || {};
+        return this._shadeCache[baseColor] ||= [-13, -5, 5, 13].map(a => this.adjustBrightness(baseColor, a));
+    }
+
+    /**
+     * Draw speckles in one path per shade (instead of one fill per dot).
+     * pick() returns [x, y] or null.
+     */
+    drawSpeckles(count, baseColor, pick) {
         const ctx = this.terrainCtx;
+        const shades = this.speckleShades(baseColor);
+        const paths = shades.map(() => new Path2D());
+        for (let i = 0; i < count; i++) {
+            const pt = pick();
+            if (!pt) continue;
+            const r = 2 + Math.random() * 3;
+            const path = paths[(Math.random() * shades.length) | 0];
+            path.moveTo(pt[0] + r, pt[1]);
+            path.arc(pt[0], pt[1], r, 0, Math.PI * 2);
+        }
+        for (let i = 0; i < shades.length; i++) {
+            ctx.fillStyle = shades[i];
+            ctx.fill(paths[i]);
+        }
+    }
+
+    addShapeTexture(left, top, width, height, shapeType) {
         const baseColor = this.terrainColors[this.selectedTerrainType];
         const count = Math.floor((width * height) / 200); // Density based on size
-
-        for (let i = 0; i < count; i++) {
-            let px, py;
+        this.drawSpeckles(count, baseColor, () => {
             if (shapeType === 'rect') {
-                px = left + Math.random() * width;
-                py = top + Math.random() * height;
-            } else {
-                // For ellipse, use rejection sampling
-                const rx = width / 2;
-                const ry = height / 2;
-                const cx = left + rx;
-                const cy = top + ry;
-                let valid = false;
-                while (!valid) {
-                    px = left + Math.random() * width;
-                    py = top + Math.random() * height;
-                    const dx = (px - cx) / rx;
-                    const dy = (py - cy) / ry;
-                    if (dx * dx + dy * dy <= 1) valid = true;
-                }
+                return [left + Math.random() * width, top + Math.random() * height];
             }
-
-            ctx.fillStyle = this.adjustBrightness(baseColor, (Math.random() - 0.5) * 30);
-            ctx.beginPath();
-            ctx.arc(px, py, 2 + Math.random() * 3, 0, Math.PI * 2);
-            ctx.fill();
-        }
+            // Ellipse: rejection sampling
+            const rx = width / 2, ry = height / 2;
+            const cx = left + rx, cy = top + ry;
+            for (let tries = 0; tries < 20; tries++) {
+                const px = left + Math.random() * width;
+                const py = top + Math.random() * height;
+                const dx = (px - cx) / rx, dy = (py - cy) / ry;
+                if (dx * dx + dy * dy <= 1) return [px, py];
+            }
+            return null;
+        });
     }
 
     /**
      * Add texture to terrain
      */
     addTerrainTexture(x, y, radius) {
-        const ctx = this.terrainCtx;
         const baseColor = this.terrainColors[this.selectedTerrainType];
-
-        // Add some noise/speckles for texture
-        for (let i = 0; i < 10; i++) {
+        // Some noise/speckles for texture
+        this.drawSpeckles(10, baseColor, () => {
             const angle = Math.random() * Math.PI * 2;
             const dist = Math.random() * radius * 0.8;
-            const px = x + Math.cos(angle) * dist;
-            const py = y + Math.sin(angle) * dist;
-
-            ctx.fillStyle = this.adjustBrightness(baseColor, (Math.random() - 0.5) * 30);
-            ctx.beginPath();
-            ctx.arc(px, py, 2 + Math.random() * 3, 0, Math.PI * 2);
-            ctx.fill();
-        }
+            return [x + Math.cos(angle) * dist, y + Math.sin(angle) * dist];
+        });
     }
 
     /**
@@ -676,9 +756,9 @@ export class MapEditor {
         // Remove any redo states
         this.history = this.history.slice(0, this.historyIndex + 1);
 
-        // Save terrain as image data
+        // Save terrain as image data, plus the spawn markers
         const imageData = this.terrainCtx.getImageData(0, 0, this.worldWidth, this.worldHeight);
-        this.history.push(imageData);
+        this.history.push({ image: imageData, spawns: this.cloneSpawns() });
 
         // Limit history size
         if (this.history.length > this.maxHistory) {
@@ -693,10 +773,26 @@ export class MapEditor {
     /**
      * Undo last action
      */
+    cloneSpawns() {
+        return {
+            team1: this.spawns.team1.map(s => ({ x: s.x, y: s.y })),
+            team2: this.spawns.team2.map(s => ({ x: s.x, y: s.y }))
+        };
+    }
+
+    restoreHistory(entry) {
+        this.terrainCtx.putImageData(entry.image, 0, 0);
+        this.spawns = {
+            team1: entry.spawns.team1.map(s => ({ ...s })),
+            team2: entry.spawns.team2.map(s => ({ ...s }))
+        };
+        this.dirty = true;
+    }
+
     undo() {
         if (this.historyIndex > 0) {
             this.historyIndex--;
-            this.terrainCtx.putImageData(this.history[this.historyIndex], 0, 0);
+            this.restoreHistory(this.history[this.historyIndex]);
             this.refreshActionUI();
         }
     }
@@ -707,7 +803,7 @@ export class MapEditor {
     redo() {
         if (this.historyIndex < this.history.length - 1) {
             this.historyIndex++;
-            this.terrainCtx.putImageData(this.history[this.historyIndex], 0, 0);
+            this.restoreHistory(this.history[this.historyIndex]);
             this.refreshActionUI();
         }
     }
@@ -716,6 +812,11 @@ export class MapEditor {
      * Main render loop
      */
     render() {
+        // Keep the loop alive, but only draw when something changed
+        this.animationId = requestAnimationFrame(this.render);
+        if (!this.dirty) return;
+        this.dirty = false;
+
         const ctx = this.ctx;
 
         // Clear screen
@@ -761,9 +862,6 @@ export class MapEditor {
         // Draw lightweight on-canvas HUD (coords + zoom). The tool UI now lives
         // in the HTML sidebar, so this only shows context that follows the view.
         this.drawHUD();
-
-        // Continue loop
-        this.animationId = requestAnimationFrame(this.render);
     }
 
     /**
@@ -783,10 +881,13 @@ export class MapEditor {
         const ctx = this.ctx;
         const waterY = this.worldHeight - 60;
 
-        const gradient = ctx.createLinearGradient(0, waterY, 0, this.worldHeight);
-        gradient.addColorStop(0, 'rgba(30, 144, 255, 0.8)');
-        gradient.addColorStop(1, 'rgba(0, 50, 100, 0.9)');
-        ctx.fillStyle = gradient;
+        if (!this._waterGrad) {
+            const gradient = ctx.createLinearGradient(0, waterY, 0, this.worldHeight);
+            gradient.addColorStop(0, 'rgba(30, 144, 255, 0.8)');
+            gradient.addColorStop(1, 'rgba(0, 50, 100, 0.9)');
+            this._waterGrad = gradient;
+        }
+        ctx.fillStyle = this._waterGrad;
         ctx.fillRect(0, waterY, this.worldWidth, 60);
     }
 
@@ -798,19 +899,17 @@ export class MapEditor {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
         ctx.lineWidth = 1;
 
+        // One path, one stroke
+        ctx.beginPath();
         for (let x = 0; x <= this.worldWidth; x += this.gridSize) {
-            ctx.beginPath();
             ctx.moveTo(x, 0);
             ctx.lineTo(x, this.worldHeight);
-            ctx.stroke();
         }
-
         for (let y = 0; y <= this.worldHeight; y += this.gridSize) {
-            ctx.beginPath();
             ctx.moveTo(0, y);
             ctx.lineTo(this.worldWidth, y);
-            ctx.stroke();
         }
+        ctx.stroke();
     }
 
     /**
@@ -1121,8 +1220,9 @@ export class MapEditor {
      * Import map from JSON
      */
     importMap(mapData) {
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             const img = new Image();
+            img.onerror = () => reject(new Error('The map image could not be loaded'));
             img.onload = () => {
                 this.terrainCtx.clearRect(0, 0, this.worldWidth, this.worldHeight);
                 this.terrainCtx.drawImage(img, 0, 0);
@@ -1132,8 +1232,13 @@ export class MapEditor {
                 this.calculateMapBounds();
                 this.saveToHistory();
                 this.refreshSwatchUI();
+                this.dirty = true;
                 resolve();
             };
+            if (typeof mapData?.terrain !== 'string') {
+                reject(new Error('The map has no terrain image'));
+                return;
+            }
             img.src = mapData.terrain;
         });
     }
@@ -1171,6 +1276,7 @@ export class MapEditor {
             this.placedObjects = [];
             this.spawns = { team1: [], team2: [] };
             this.saveToHistory();
+            this.dirty = true;
 
             log.debug('🖼️ Image imported (Full Fill):', img.width, 'x', img.height, '→', this.worldWidth, 'x', this.worldHeight);
             resolve();
@@ -1242,14 +1348,12 @@ export class MapEditor {
      * Clean up resources
      */
     destroy() {
-        if (this.animationId) {
-            cancelAnimationFrame(this.animationId);
-        }
-        this.canvas.removeEventListener('mousemove', this.handleMouseMove);
-        this.canvas.removeEventListener('mousedown', this.handleMouseDown);
-        this.canvas.removeEventListener('mouseup', this.handleMouseUp);
-        this.canvas.removeEventListener('wheel', this.handleWheel);
-        window.removeEventListener('keydown', this.handleKeyDown);
-        window.removeEventListener('resize', this.handleResize);
+        this.detachListeners();
+        // Free the undo snapshots (~11.5 MB each) and the map backing store
+        this.history = [];
+        this.historyIndex = -1;
+        this.terrainCanvas.width = 0;
+        this.terrainCanvas.height = 0;
+        this.initialized = false;
     }
 }

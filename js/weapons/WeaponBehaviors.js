@@ -70,10 +70,9 @@ const launchProjectile = {
         game.shotgunShotsRemaining = 0;
 
         // Spawn projectile away from koala in the firing direction so it
-        // doesn't immediately hit the shooter
-        const spawnOffset = 30;
-        const spawnX = koala.x + Math.cos(angle) * spawnOffset;
-        const spawnY = (koala.y - 10) + Math.sin(angle) * spawnOffset;
+        // doesn't immediately hit the shooter (but not inside a wall, or
+        // past a koala standing point-blank)
+        const { x: spawnX, y: spawnY } = game.muzzlePoint(koala, angle, 30);
 
         const projectile = game.weaponManager.createProjectile(spawnX, spawnY, angle, power);
         if (!projectile) {
@@ -191,9 +190,7 @@ export const WEAPON_BEHAVIORS = {
             game.projectileGraceTimer = 0.1;
             game.shotgunShotsRemaining--;
 
-            const spawnOffset = 30;
-            const spawnX = koala.x + Math.cos(angle) * spawnOffset;
-            const spawnY = (koala.y - 10) + Math.sin(angle) * spawnOffset;
+            const { x: spawnX, y: spawnY } = game.muzzlePoint(koala, angle, 30);
 
             // Pellets fan out across the spread angle
             const pelletCount = weapon.pelletCount || 6;
@@ -230,15 +227,11 @@ export const WEAPON_BEHAVIORS = {
             game.stats?.onShot(koala, weapon, null);
 
             // No projectile, but the swing still ends the turn phase once the
-            // animation is done (turn-counter guard: never fire into a turn
-            // that started since)
+            // animation is done: the projectile phase hands over to retreat
+            // after the grace period, once nothing is still flying (a
+            // knocked koala landing on a mine, say)
             game.phase = 'projectile';
-            const swingTurn = game.turnManager.turnCounter;
-            game.scheduleDelayedAction(500, () => {
-                if (game.turnManager.turnCounter === swingTurn && game.projectiles.length === 0) {
-                    game.startRetreat();
-                }
-            });
+            game.projectileGraceTimer = 0.5;
         }
     },
     kamikaze: {

@@ -47,6 +47,12 @@ export class Renderer {
         });
     }
 
+    /** A weapon sprite that actually decoded (complete alone is also true for broken images). */
+    weaponSprite(name) {
+        const img = this.sprites.weapons[name];
+        return img && img.complete && img.naturalWidth > 0 ? img : null;
+    }
+
     /**
      * Load sprite and remove background (client-side chroma key)
      */
@@ -68,60 +74,46 @@ export class Renderer {
             const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
             const data = imageData.data;
 
-            // Flood Fill Algorithm to remove background starting from corners
-            // This prevents removing white parts inside the sprite (eyes, etc)
             const w = canvas.width;
             const h = canvas.height;
-            const visited = new Uint8Array(w * h);
-            const queue = [];
 
-            // Add corners to queue
-            const addPixel = (x, y) => {
-                if (x >= 0 && x < w && y >= 0 && y < h) {
-                    queue.push(y * w + x);
-                }
-            };
+            // Already has real transparency (a keyed PNG): leave it alone
+            const cornerAlpha = [0, (w - 1) * 4, (h - 1) * w * 4, ((h - 1) * w + w - 1) * 4]
+                .map(i => data[i + 3]);
+            const hasAlpha = cornerAlpha.some(a => a < 250);
 
-            addPixel(0, 0);
-            addPixel(w - 1, 0);
-            addPixel(0, h - 1);
-            addPixel(w - 1, h - 1);
+            if (!hasAlpha) {
+                // Flood fill from the corners removes the flat background
+                // without touching same-coloured pixels inside the sprite
+                const visited = new Uint8Array(w * h);
+                const queue = [];
+                const bgR = data[0], bgG = data[1], bgB = data[2];
+                const tolerance = 50; // JPEG compression artifacts
+                // The "near-white" safety net only makes sense on a light
+                // background; on a dark one it would eat dark outlines
+                const bgIsLight = bgR > 200 && bgG > 200 && bgB > 200;
+                const push = (idx) => {
+                    if (visited[idx]) return;
+                    visited[idx] = 1; // marked on push: each pixel queued once
+                    queue.push(idx);
+                };
+                push(0); push(w - 1); push((h - 1) * w); push(h * w - 1);
 
-            // Get background reference color from top-left
-            const bgR = data[0];
-            const bgG = data[1];
-            const bgB = data[2];
-            const tolerance = 50; // High tolerance for compression artifacts
-
-            while (queue.length > 0) {
-                const idx = queue.pop();
-                if (visited[idx]) continue;
-                visited[idx] = 1;
-
-                const i = idx * 4;
-                const r = data[i];
-                const g = data[i + 1];
-                const b = data[i + 2];
-
-                // Check if this pixel matches background (using top-left as valid ref)
-                // Or is very bright white (safety for white backgrounds)
-                const isBg = (Math.abs(r - bgR) <= tolerance &&
-                    Math.abs(g - bgG) <= tolerance &&
-                    Math.abs(b - bgB) <= tolerance) ||
-                    (r > 230 && g > 230 && b > 230);
-
-                if (isBg) {
+                while (queue.length > 0) {
+                    const idx = queue.pop();
+                    const i = idx * 4;
+                    const r = data[i], g = data[i + 1], b = data[i + 2];
+                    const isBg = (Math.abs(r - bgR) <= tolerance &&
+                        Math.abs(g - bgG) <= tolerance &&
+                        Math.abs(b - bgB) <= tolerance) ||
+                        (bgIsLight && r > 230 && g > 230 && b > 230);
+                    if (!isBg) continue;
                     data[i + 3] = 0; // Make transparent
-
-                    // Add neighbors
                     const x = idx % w;
-                    const y = Math.floor(idx / w);
-
-                    // Simple 4-way connectivity
-                    if (x > 0 && !visited[idx - 1]) queue.push(idx - 1);
-                    if (x < w - 1 && !visited[idx + 1]) queue.push(idx + 1);
-                    if (y > 0 && !visited[idx - w]) queue.push(idx - w);
-                    if (y < h - 1 && !visited[idx + w]) queue.push(idx + w);
+                    if (x > 0) push(idx - 1);
+                    if (x < w - 1) push(idx + 1);
+                    if (idx >= w) push(idx - w);
+                    if (idx < (h - 1) * w) push(idx + w);
                 }
             }
 
@@ -160,6 +152,20 @@ export class Renderer {
     render() {
         const ctx = this.ctx;
         const camera = this.game.camera;
+
+        // Wall-clock frame time for cosmetic animation (clouds, waves), so
+        // they move at the same speed at 60, 120 or 144 Hz
+        const now = performance.now();
+        this.frameDt = this._lastRenderAt ? Math.min(0.1, (now - this._lastRenderAt) / 1000) : 1 / 60;
+        this._lastRenderAt = now;
+
+        // Visible world rect (with a margin), reused by every culling check
+        const view = this.view || (this.view = { left: 0, top: 0, right: 0, bottom: 0 });
+        const zoom = camera.zoom || 1;
+        view.left = camera.x - 60;
+        view.top = camera.y - 60;
+        view.right = camera.x + this.canvas.width / zoom + 60;
+        view.bottom = camera.y + this.canvas.height / zoom + 60;
 
         // Clear canvas
         ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -214,11 +220,12 @@ export class Renderer {
         // Draw particles
         this.drawParticles();
 
-        // Draw weather (rain/snow/ash in front of the action, WA-style)
-        this.game.weather.render(ctx);
-
         // Draw water
         this.drawWater();
+
+        // Draw weather (rain/snow/ash in front of the action and the water,
+        // so rain ripples on the surface stay visible)
+        this.game.weather.render(ctx);
 
         // Draw aiming indicator
         this.drawAimingIndicator();
@@ -240,13 +247,23 @@ export class Renderer {
         } else {
             // Themed sky for generated maps (falls back to the default
             // gradient for custom/editor maps with no theme)
+            // Rebuilt whenever the theme (or the lack of one: custom maps)
+            // or the canvas height changes, so it never shows a stale sky
             const theme = this.game.terrain.theme;
-            if (theme && (this._skyThemeId !== theme.id || this._skyHeight !== this.canvas.height)) {
+            const skyId = theme ? theme.id : 'default';
+            if (this._skyThemeId !== skyId || this._skyHeight !== this.canvas.height) {
                 const grad = this.ctx.createLinearGradient(0, 0, 0, this.canvas.height);
-                const stops = [0, 0.35, 0.7, 1];
-                theme.sky.forEach((color, i) => grad.addColorStop(stops[i], color));
+                if (theme) {
+                    const stops = [0, 0.35, 0.7, 1];
+                    theme.sky.forEach((color, i) => grad.addColorStop(stops[i], color));
+                } else {
+                    grad.addColorStop(0, '#1e3c72');
+                    grad.addColorStop(0.3, '#2a5298');
+                    grad.addColorStop(0.6, '#87CEEB');
+                    grad.addColorStop(1, '#e0f7fa');
+                }
                 this.skyGradient = grad;
-                this._skyThemeId = theme.id;
+                this._skyThemeId = skyId;
                 this._skyHeight = this.canvas.height;
             }
             this.ctx.fillStyle = this.skyGradient;
@@ -264,7 +281,8 @@ export class Renderer {
         ctx.fillStyle = this.game.terrain.theme?.cloud || 'rgba(255, 255, 255, 0.8)';
 
         // Clouds drift with the wind (WA-style), wrapping around the world
-        this.cloudDrift = (this.cloudDrift || 0) + this.game.wind * 0.6;
+        // (0.6 px per 60 Hz frame, scaled to the real frame time)
+        this.cloudDrift = (this.cloudDrift || 0) + this.game.wind * 36 * (this.frameDt ?? 1 / 60);
         const span = this.game.worldWidth + 600;
 
         // Simple cloud shapes with parallax
@@ -296,7 +314,24 @@ export class Renderer {
      */
     drawTerrain() {
         const terrainCanvas = this.game.terrain.getCanvas();
-        this.ctx.drawImage(terrainCanvas, 0, 0);
+        // Blit only the visible part of the 2400×1200 map
+        const v = this.view;
+        if (!v) {
+            this.ctx.drawImage(terrainCanvas, 0, 0);
+            return;
+        }
+        const sx = Math.max(0, Math.floor(v.left));
+        const sy = Math.max(0, Math.floor(v.top));
+        const ex = Math.min(terrainCanvas.width, Math.ceil(v.right));
+        const ey = Math.min(terrainCanvas.height, Math.ceil(v.bottom));
+        if (ex <= sx || ey <= sy) return;
+        this.ctx.drawImage(terrainCanvas, sx, sy, ex - sx, ey - sy, sx, sy, ex - sx, ey - sy);
+    }
+
+    /** Is a world point (with a radius) inside the visible area? */
+    inView(x, y, r = 0) {
+        const v = this.view;
+        return !v || (x + r >= v.left && x - r <= v.right && y + r >= v.top && y - r <= v.bottom);
     }
 
     /**
@@ -310,17 +345,19 @@ export class Renderer {
             for (const koala of team.koalas) {
                 // Draw dead koalas first (so alive ones render on top).
                 // Exploded koalas leave only a gravestone (drawn separately)
-                if (!koala.isAlive && !koala.vanished) {
+                if (!koala.isAlive && !koala.vanished && this.inView(koala.x, koala.y, 60)) {
                     this.drawDeadKoala(koala);
                 }
             }
         }
 
-        // Draw alive koalas
+        // Draw alive koalas (off-screen ones are skipped; the current koala
+        // always animates so its pose is ready when the camera arrives)
         for (const team of this.game.teams) {
             for (const koala of team.koalas) {
                 if (koala.isAlive) {
                     const isCurrent = koala === currentKoala;
+                    if (!isCurrent && !this.inView(koala.x, koala.y, 90)) continue;
                     this.drawKoala(koala, isCurrent);
                 }
             }
@@ -332,6 +369,7 @@ export class Renderer {
      */
     drawGraves() {
         for (const grave of this.game.graves) {
+            if (!this.inView(grave.x, grave.y, 40)) continue;
             drawGrave(this.ctx, grave.x, grave.y, grave.style);
         }
     }
@@ -579,7 +617,13 @@ export class Renderer {
         // Draw pill-shaped background
         const text = health.toString();
         ctx.font = 'bold 14px Outfit';
-        const textWidth = ctx.measureText(text).width;
+        // Width per number, measured once (measureText per koala per frame adds up)
+        const widths = this._hpTextWidths || (this._hpTextWidths = new Map());
+        let textWidth = widths.get(text);
+        if (textWidth === undefined) {
+            textWidth = ctx.measureText(text).width;
+            if (widths.size < 1000) widths.set(text, textWidth);
+        }
         const pillWidth = textWidth + 10;
         const pillHeight = 16;
 
@@ -1078,6 +1122,7 @@ export class Renderer {
             if (proj.homingTarget) {
                 this.drawHomingTargetMarker(proj.homingTarget.x, proj.homingTarget.y);
             }
+            if (!this.inView(proj.x, proj.y, 40)) continue;
 
             ctx.save();
             ctx.translate(proj.x, proj.y);
@@ -1134,9 +1179,9 @@ export class Renderer {
 
             ctx.restore();
 
-            // Draw timer indicator if active and started - UPRIGHT
+            // The ONE place fuse/trigger countdowns are drawn (upright).
             // User requested: Hide timer on grenades after throw (they only want it before throw)
-            if (proj.timerStarted && proj.timer !== null && proj.type !== 'grenade') {
+            if (proj.timerStarted && proj.timer != null && proj.type !== 'grenade') {
                 const timeLeft = Math.ceil(proj.timer - proj.timeOnGround);
                 if (timeLeft >= 0) {
                     ctx.save();
@@ -1178,6 +1223,7 @@ export class Renderer {
 
         const now = performance.now();
         for (const fire of patches) {
+            if (!this.inView(fire.x, fire.y, 40)) continue;
             ctx.save();
             ctx.translate(fire.x, fire.y);
 
@@ -1255,20 +1301,19 @@ export class Renderer {
      * Draw grenade projectile
      */
     drawGrenade(ctx, proj) {
-        if (this.sprites.weapons['grenade'] && this.sprites.weapons['grenade'].complete) {
+        if (this.weaponSprite('grenade')) {
             const size = 24;
             ctx.drawImage(this.sprites.weapons['grenade'], -size / 2, -size / 2, size, size);
         } else {
-            // Fallback drawing
+            // Fallback drawing (outline belongs to this circle only)
             ctx.fillStyle = '#2ecc71';
             ctx.beginPath();
             ctx.arc(0, 0, 8, 0, Math.PI * 2);
             ctx.fill();
+            ctx.strokeStyle = '#27ae60';
+            ctx.lineWidth = 2;
+            ctx.stroke();
         }
-
-        ctx.strokeStyle = '#27ae60';
-        ctx.lineWidth = 2;
-        ctx.stroke();
 
         // Fuse
         ctx.fillStyle = '#8B4513';
@@ -1281,31 +1326,8 @@ export class Renderer {
         ctx.beginPath();
         ctx.arc(0, -14, sparkSize, 0, Math.PI * 2);
         ctx.fill();
-
-        // Draw timer countdown if timer has started
-        if (proj.timerStarted && proj.timer !== null) {
-            const timeLeft = Math.max(0, proj.timer - proj.timeOnGround);
-            const displayTime = Math.ceil(timeLeft);
-
-            ctx.save();
-            // Counter-rotate so text is always upright
-            ctx.rotate(-proj.rotation);
-
-            // Timer background
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-            ctx.beginPath();
-            ctx.arc(0, -25, 12, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Timer text
-            ctx.fillStyle = timeLeft <= 1 ? '#ff4444' : '#ffffff';
-            ctx.font = 'bold 14px Arial';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(displayTime.toString(), 0, -25);
-
-            ctx.restore();
-        }
+        // (No countdown on thrown grenades — by request; timers for other
+        // fused projectiles are drawn in one place, see drawProjectiles)
     }
 
     /**
@@ -1539,7 +1561,7 @@ export class Renderer {
      * Draw dynamite projectile
      */
     drawDynamite(ctx, proj) {
-        if (this.sprites.weapons['dynamite'] && this.sprites.weapons['dynamite'].complete) {
+        if (this.weaponSprite('dynamite')) {
             const size = 32;
             // Draw upright (dynamite sprite is vertical)
             ctx.drawImage(this.sprites.weapons['dynamite'], -size / 2, -size / 2, size, size);
@@ -1568,7 +1590,7 @@ export class Renderer {
      * Draw mine projectile/object
      */
     drawMine(ctx, proj) {
-        if (this.sprites.weapons['mine'] && this.sprites.weapons['mine'].complete) {
+        if (this.weaponSprite('mine')) {
             const size = 28;
             ctx.drawImage(this.sprites.weapons['mine'], -size / 2, -size / 2, size, size);
         } else {
@@ -1599,37 +1621,13 @@ export class Renderer {
                 ctx.fill();
             }
         }
-
-        // Draw numeric countdown if triggered
-        if (proj.isTriggered && proj.triggerTimer !== null && proj.triggerDelay !== null) {
-            const timeLeft = Math.max(0, proj.triggerDelay - proj.triggerTimer);
-            const displayTime = Math.ceil(timeLeft);
-
-            ctx.save();
-            // Counter-rotate so text is always upright
-            ctx.rotate(-proj.rotation);
-
-            // Timer background
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-            ctx.beginPath();
-            ctx.arc(0, -25, 12, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Timer text
-            ctx.fillStyle = timeLeft <= 1 ? '#ff4444' : '#ffffff';
-            ctx.font = 'bold 14px Arial';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(displayTime.toString(), 0, -25);
-
-            ctx.restore();
-        }
     }
+
     /**
      * Draw holy grenade projectile
      */
     drawHolyGrenade(ctx, proj) {
-        if (this.sprites.weapons['holygrenade'] && this.sprites.weapons['holygrenade'].complete) {
+        if (this.weaponSprite('holygrenade')) {
             const size = 32;
             ctx.drawImage(this.sprites.weapons['holygrenade'], -size / 2, -size / 2, size, size);
         } else {
@@ -1652,36 +1650,6 @@ export class Renderer {
         ctx.beginPath();
         ctx.arc(0, 0, 14, 0, Math.PI * 2);
         ctx.stroke();
-
-        // Draw timer countdown if timer has started
-        if (proj.timerStarted && proj.timer !== null) {
-            const timeLeft = Math.max(0, proj.timer - proj.timeOnGround);
-            const displayTime = Math.ceil(timeLeft);
-
-            ctx.save();
-            // Counter-rotate so text is always upright
-            ctx.rotate(-proj.rotation);
-
-            // Timer background (golden for holy grenade)
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-            ctx.beginPath();
-            ctx.arc(0, -30, 14, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Golden border
-            ctx.strokeStyle = '#f1c40f';
-            ctx.lineWidth = 2;
-            ctx.stroke();
-
-            // Timer text
-            ctx.fillStyle = timeLeft <= 1 ? '#ff4444' : '#f1c40f';
-            ctx.font = 'bold 16px Arial';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(displayTime.toString(), 0, -30);
-
-            ctx.restore();
-        }
     }
 
     /**
@@ -1704,9 +1672,15 @@ export class Renderer {
      */
     drawParticles() {
         const ctx = this.ctx;
+        const v = this.view;
+        // State is set per particle and reset once at the end (no
+        // save()/restore() per particle)
+        ctx.globalAlpha = 1;
 
         for (const p of this.game.particles) {
+            if (v && (p.x < v.left - 120 || p.x > v.right + 120 || p.y < v.top - 120 || p.y > v.bottom + 120)) continue;
             if (p.type === 'explosion') {
+                ctx.globalAlpha = 1;
                 // Explosion ring
                 ctx.strokeStyle = `rgba(255, 200, 50, ${p.alpha})`;
                 ctx.lineWidth = 5;
@@ -1721,50 +1695,44 @@ export class Renderer {
                 ctx.arc(p.x, p.y, currentRadius * 0.5, 0, Math.PI * 2);
                 ctx.fill();
             } else if (p.type === 'debris') {
+                ctx.globalAlpha = 1;
                 ctx.fillStyle = p.color;
                 ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
             } else if (p.type === 'floatingText') {
-                const alpha = 1 - (p.time / p.lifetime);
-                ctx.save();
+                // A dark outline instead of shadowBlur (a blur per text per
+                // frame is expensive)
+                ctx.globalAlpha = Math.max(0, 1 - (p.time / p.lifetime));
                 ctx.font = `bold ${p.size}px Arial`;
-                ctx.fillStyle = p.color;
-                ctx.globalAlpha = alpha;
                 ctx.textAlign = 'center';
-                ctx.shadowColor = '#000';
-                ctx.shadowBlur = 4;
+                ctx.lineJoin = 'round';
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+                ctx.strokeText(p.text, p.x, p.y);
+                ctx.fillStyle = p.color;
                 ctx.fillText(p.text, p.x, p.y);
-                ctx.restore();
             } else if (p.type === 'spark') {
-                const alpha = 1 - (p.time / p.lifetime);
-                ctx.save();
-                ctx.globalAlpha = alpha;
+                ctx.globalAlpha = Math.max(0, 1 - (p.time / p.lifetime));
                 ctx.fillStyle = p.color;
                 ctx.beginPath();
                 ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
                 ctx.fill();
-                ctx.restore();
             } else if (p.type === 'smoke') {
                 const progress = p.time / p.lifetime;
-                const alpha = (1 - progress) * 0.6;
-                const size = p.size * (1 + progress); // Expand as it dissipates
-                ctx.save();
-                ctx.globalAlpha = alpha;
+                ctx.globalAlpha = Math.max(0, (1 - progress) * 0.6);
                 ctx.fillStyle = p.color || '#888';
                 ctx.beginPath();
-                ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+                ctx.arc(p.x, p.y, p.size * (1 + progress), 0, Math.PI * 2); // Expand as it dissipates
                 ctx.fill();
-                ctx.restore();
             } else if (p.type === 'splash') {
-                const alpha = 1 - (p.time / p.lifetime);
-                ctx.save();
-                ctx.globalAlpha = alpha;
+                ctx.globalAlpha = Math.max(0, 1 - (p.time / p.lifetime));
                 ctx.fillStyle = p.color || 'rgba(120, 190, 255, 0.9)';
                 ctx.beginPath();
                 ctx.ellipse(p.x, p.y, p.size, p.size * 1.4, 0, 0, Math.PI * 2);
                 ctx.fill();
-                ctx.restore();
             }
         }
+        ctx.globalAlpha = 1;
+        ctx.lineJoin = 'miter';
     }
 
     /**
@@ -1776,16 +1744,17 @@ export class Renderer {
 
         // Water surface position — ease toward the logical (possibly rising) level
         const targetWaterY = this.game.waterLevel ?? (this.game.worldHeight - 60);
+        const steps = (this.frameDt ?? 1 / 60) * 60; // in 60 Hz frames
         if (this.renderWaterY === null) {
             this.renderWaterY = targetWaterY;
         } else {
-            this.renderWaterY += (targetWaterY - this.renderWaterY) * 0.08;
+            this.renderWaterY += (targetWaterY - this.renderWaterY) * (1 - Math.pow(1 - 0.08, steps));
         }
 
         // Waves scroll with the wind (WA-style); a slight ambient drift keeps
         // the surface alive in dead calm. Separate clock drives the tide bob.
-        this.waterOffset += 0.012 + this.game.wind * 0.06;
-        this.waterTime = (this.waterTime || 0) + 0.016;
+        this.waterOffset += (0.012 + this.game.wind * 0.06) * steps;
+        this.waterTime = (this.waterTime || 0) + 0.016 * steps;
         const bob = Math.sin(this.waterTime * 0.9) * 1.5;
         const waterY = this.renderWaterY + bob;
 
@@ -1823,43 +1792,64 @@ export class Renderer {
             }
         };
 
-        for (const layer of layers) {
-            if (layer.color) {
-                ctx.fillStyle = layer.color;
+        // Body gradient: built once per look, in water-local space (y = 0
+        // at the surface) and positioned with a translate
+        const gradKey = suddenDeath ? 'sd' : 'normal';
+        if (this._waterGradKey !== gradKey) {
+            const gradient = ctx.createLinearGradient(0, 0, 0, waterHeight);
+            if (suddenDeath) {
+                gradient.addColorStop(0, 'rgba(150, 60, 160, 0.95)');
+                gradient.addColorStop(0.3, 'rgba(90, 30, 110, 1)');
+                gradient.addColorStop(1, 'rgba(30, 5, 45, 1)');
             } else {
-                // Front layer carries the main body gradient
-                const gradient = ctx.createLinearGradient(0, waterY, 0, waterY + waterHeight);
-                if (suddenDeath) {
-                    gradient.addColorStop(0, 'rgba(150, 60, 160, 0.95)');
-                    gradient.addColorStop(0.3, 'rgba(90, 30, 110, 1)');
-                    gradient.addColorStop(1, 'rgba(30, 5, 45, 1)');
-                } else {
-                    gradient.addColorStop(0, 'rgba(30, 144, 255, 0.9)');
-                    gradient.addColorStop(0.3, 'rgba(0, 100, 180, 1)');
-                    gradient.addColorStop(1, 'rgba(0, 30, 80, 1)');
-                }
-                ctx.fillStyle = gradient;
+                gradient.addColorStop(0, 'rgba(30, 144, 255, 0.9)');
+                gradient.addColorStop(0.3, 'rgba(0, 100, 180, 1)');
+                gradient.addColorStop(1, 'rgba(0, 30, 80, 1)');
             }
-            traceWave(layer);
-            ctx.lineTo(viewRight, waterY + waterHeight);
-            ctx.lineTo(viewLeft, waterY + waterHeight);
-            ctx.closePath();
-            ctx.fill();
+            this._waterGrad = gradient;
+            this._waterGradKey = gradKey;
         }
 
-        // Sparkling crest highlight along the front wave
-        const front = layers[layers.length - 1];
-        ctx.strokeStyle = suddenDeath ? 'rgba(255, 180, 255, 0.4)' : 'rgba(255, 255, 255, 0.35)';
-        ctx.lineWidth = 2;
-        traceWave(front);
-        ctx.stroke();
+        for (const layer of layers) {
+            if (layer.color) {
+                traceWave(layer);
+                ctx.fillStyle = layer.color;
+                ctx.lineTo(viewRight, waterY + waterHeight);
+                ctx.lineTo(viewLeft, waterY + waterHeight);
+                ctx.closePath();
+                ctx.fill();
+                continue;
+            }
+            // Front layer: traced ONCE (in surface-local space so the cached
+            // gradient lines up), filled with the body gradient, and its crest
+            // stroked as the sparkling highlight
+            const crest = new Path2D();
+            let first = true;
+            for (let x = viewLeft; x <= viewRight; x += 6) {
+                const waveY = -layer.lift +
+                    Math.sin(x * layer.freq + this.waterOffset * layer.speed + layer.lift) * layer.amp;
+                if (first) { crest.moveTo(x, waveY); first = false; } else crest.lineTo(x, waveY);
+            }
+            const body = new Path2D(crest);
+            body.lineTo(viewRight, waterHeight);
+            body.lineTo(viewLeft, waterHeight);
+            body.closePath();
+            ctx.save();
+            ctx.translate(0, waterY);
+            ctx.fillStyle = this._waterGrad;
+            ctx.fill(body);
+            ctx.strokeStyle = suddenDeath ? 'rgba(255, 180, 255, 0.4)' : 'rgba(255, 255, 255, 0.35)';
+            ctx.lineWidth = 2;
+            ctx.stroke(crest);
+            ctx.restore();
+        }
     }
     /**
      * Draw all active loot crates
      */
     drawLootCrates() {
-        // Delegate to LootManager
-        this.game.lootManager.render(this.ctx);
+        // Delegate to LootManager (it skips crates outside the view)
+        this.game.lootManager.render(this.ctx, this.view);
     }
 
     /**
@@ -1874,17 +1864,23 @@ export class Renderer {
         const w = 26;
         const h = 34;
 
-        for (const drum of drums) {
-            ctx.save();
-            ctx.translate(drum.x, drum.y);
-
-            // Body with a metallic side-lit gradient
+        // Metallic side-lit body gradient, in drum-local space: built once
+        if (!this._drumGrad) {
             const grad = ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
             grad.addColorStop(0, '#3a3f44');
             grad.addColorStop(0.35, '#6a7178');
             grad.addColorStop(0.55, '#7d858d');
             grad.addColorStop(1, '#2e3236');
-            ctx.fillStyle = grad;
+            this._drumGrad = grad;
+        }
+
+        for (const drum of drums) {
+            if (!this.inView(drum.x, drum.y - h / 2, 40)) continue;
+            ctx.save();
+            ctx.translate(drum.x, drum.y);
+
+            // Body with a metallic side-lit gradient
+            ctx.fillStyle = this._drumGrad;
             this._roundRect(ctx, -w / 2, -h, w, h, 3);
             ctx.fill();
 
@@ -1911,12 +1907,16 @@ export class Renderer {
             ctx.lineWidth = 1;
             ctx.stroke();
 
-            // Flame warning mark on the band
+            // Flame warning mark on the band (a small drawn flame: emoji
+            // text rendering per drum per frame is slow)
+            const fy = -h * 0.68 + 4;
             ctx.fillStyle = '#f5d76e';
-            ctx.font = 'bold 8px Arial';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText('🔥', 0, -h * 0.68 + 4);
+            ctx.beginPath();
+            ctx.moveTo(0, fy - 4);
+            ctx.quadraticCurveTo(3.5, fy - 0.5, 2, fy + 3);
+            ctx.quadraticCurveTo(0, fy + 4.5, -2, fy + 3);
+            ctx.quadraticCurveTo(-3.5, fy - 0.5, 0, fy - 4);
+            ctx.fill();
 
             // Lit fuse: flickering glow that ramps up as the fuse burns down
             if (drum.igniteTimer > 0) {

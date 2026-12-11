@@ -31,19 +31,30 @@ export function hashNumbers(nums) {
 }
 
 /** Everything that matters for the outcome of a match, as numbers. */
+const PHASES = ['waiting', 'countdown', 'aiming', 'firing', 'armed', 'projectile', 'blowtorch',
+    'rope', 'drill', 'retreat', 'damage', 'gameOver'];
+
 export function snapshotNumbers(game) {
-    const out = [game.frame, game.turnManager.turnCounter, game.currentTeamIndex,
-        game.currentKoalaIndex, game.wind, game.waterLevel, game.turnManager.roundNumber];
+    const tm = game.turnManager;
+    const out = [game.frame, tm.turnCounter, game.currentTeamIndex,
+        game.currentKoalaIndex, game.wind, game.waterLevel, tm.roundNumber,
+        // Clocks, phase and every RNG stream's position: two runs can agree
+        // on positions yet already be on different futures
+        tm.turnTimer, tm.retreatTimer, tm.projectileGraceTimer, PHASES.indexOf(tm.phase),
+        game.seededRandom?.getState?.() ?? 0, game.hostRandom?.getState?.() ?? 0,
+        game.aiRandom?.getState?.() ?? 0, game.delayedActions.length];
     for (const team of game.teams) {
         for (const k of team.koalas) {
-            out.push(k.x, k.y, k.vx, k.vy, k.health, k.isAlive, k.aimAngle);
+            out.push(k.x, k.y, k.vx, k.vy, k.health, k.isAlive, k.aimAngle, k.isDying, k.dyingTimer || 0);
         }
         for (const id in team.weapons) {
             const a = team.weapons[id].ammo;
             out.push(a === Infinity ? -1 : a);
         }
     }
-    for (const p of game.projectiles) out.push(p.x, p.y, p.vx, p.vy, p.stationary);
+    for (const p of game.projectiles) {
+        out.push(p.x, p.y, p.vx, p.vy, p.stationary, p.timer ?? -1, p.timeOnGround, p.isTriggered, p.triggerTimer);
+    }
     for (const c of game.lootManager.crates) out.push(c.x, c.y);
     for (const d of game.oilDrums) out.push(d.x, d.y, d.hp);
     for (const f of game.firePatches) out.push(f.x, f.y);

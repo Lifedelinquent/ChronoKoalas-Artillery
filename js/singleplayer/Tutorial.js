@@ -10,6 +10,7 @@
 
 import { defaultScheme, sanitizeScheme } from '../utils/GameScheme.js';
 import { bindingLabel } from '../utils/Settings.js';
+import { escapeHtml } from '../utils/Sanitize.js';
 
 export function buildTutorial() {
     const s = defaultScheme();
@@ -41,7 +42,8 @@ export function buildTutorial() {
 
 /** Steps: text (may use key labels) + a check run against live state. */
 function steps() {
-    const k = (a) => `<kbd>${bindingLabel(a)}</kbd>`;
+    // Key labels come from saved settings (localStorage): escape them
+    const k = (a) => `<kbd>${escapeHtml(bindingLabel(a))}</kbd>`;
     return [
         {
             title: 'Walking',
@@ -123,6 +125,14 @@ export class TutorialDirector {
         this.panel = document.getElementById('tutorial-panel');
         this.offFire = game.on('weaponFired', ({ weapon }) => this.state.fired.add(weapon.id));
         this.offRope = game.on('ropeAttached', () => { this.state.roped = true; });
+        // Events catch the quick ones a 120 ms poll can miss (a short hop,
+        // a menu opened and closed again)
+        this.offJump = game.on('koalaJumped', ({ koala, type }) => {
+            if (koala !== game.teams[0]?.koalas[0]) return;
+            if (type === 'forward' || type === 'backward') this.state.jumped = true;
+            else this.state.highJumped = true;
+        });
+        this.offMenu = game.on('weaponMenuOpened', () => { this.state.menuOpened = true; });
         this.timer = setInterval(() => this.tick(), 120);
         this.render();
     }
@@ -174,6 +184,8 @@ export class TutorialDirector {
         clearInterval(this.timer);
         this.offFire?.();
         this.offRope?.();
+        this.offJump?.();
+        this.offMenu?.();
         this.panel?.classList.add('hidden');
     }
 }

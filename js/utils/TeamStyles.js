@@ -60,6 +60,15 @@ export function defaultStyle() {
 }
 
 /** Clamp an untrusted style (from storage, network or a replay) to known values. */
+let idCounter = 0;
+
+/** A team id that can't collide, even for several made in one millisecond. */
+export function newTeamId() {
+    idCounter = (idCounter + 1) % 1296;
+    return 'team_' + Date.now().toString(36) + idCounter.toString(36) +
+        Math.floor(Math.random() * 1296).toString(36);
+}
+
 export function sanitizeStyle(s) {
     const d = defaultStyle();
     if (!s || typeof s !== 'object') return null;
@@ -67,7 +76,7 @@ export function sanitizeStyle(s) {
     const clean = (str, max) => String(str ?? '').replace(/[<>]/g, '').trim().slice(0, max);
     const names = Array.isArray(s.koalaNames) ? s.koalaNames : [];
     return {
-        id: clean(s.id, 40) || 'team_' + Date.now().toString(36),
+        id: clean(s.id, 40) || newTeamId(),
         name: clean(s.name, 24) || d.name,
         koalaNames: [0, 1, 2, 3].map(i => clean(names[i], 18) || d.koalaNames[i]),
         hat: pick(HATS, s.hat, 'none'),

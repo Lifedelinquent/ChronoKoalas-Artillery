@@ -296,7 +296,10 @@ async function lateSpectatorCatchesUp() {
 
     const hitch = mulberry(4);
     for (let i = 0; i < 60 * 22; i++) tickAll(net, hitch);
-    if (host.game.isGameOver) return { pass: false, detail: 'match ended before the spectator could join' };
+    if (host.game.isGameOver) {
+        destroyAll(net); // don't leak the clients on the early exit
+        return { pass: false, detail: 'match ended before the spectator could join' };
+    }
 
     // Arrives 22 seconds in: gets the match setup + the log so far
     const joinTurn = host.game.turnManager.turnCounter;
@@ -348,8 +351,12 @@ async function corruptedClientIsRepaired() {
     // one after that the guest must match the host again
     const cmp = compareTurns(net, { from: brokenAt + 2 });
     const turnsAfter = [...guest.turns.keys()].filter(t => t >= brokenAt + 2).length;
-    const terrainEqual = guest.game.terrain.encodeMask().join() === host.game.terrain.encodeMask().join()
-        || host.game.frame !== guest.game.frame; // only comparable on the same frame
+    // Terrain on the last turn start both reached (the live masks are on
+    // different frames — the driver keeps running — so compare there)
+    const common = [...guest.turns.keys()].filter(t => host.turns.has(t));
+    const lastCommon = common.length ? Math.max(...common) : -1;
+    const terrainEqual = lastCommon > brokenAt &&
+        guest.turns.get(lastCommon).split(':')[1] === host.turns.get(lastCommon).split(':')[1];
     destroyAll(net);
 
     const pass = cmp.ok && repaired >= 1 && repaired <= 2 && turnsAfter >= 2 && terrainEqual;

@@ -200,7 +200,9 @@ export function applyDancePose(ctx, dance, t, seed = 0) {
             ctx.scale(Math.cos(p * 7), 1);
             break;
         case 'flip': {
-            const cycle = (p * 1.2) % 1;
+            // Positive modulo: a negative phase (koala left of x=0) must not
+            // flip the lift upside down
+            const cycle = (((p * 1.2) % 1) + 1) % 1;
             const lift = Math.sin(cycle * Math.PI) * 26;
             ctx.translate(0, -lift);
             ctx.rotate(-cycle * Math.PI * 2);

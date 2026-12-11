@@ -22,6 +22,7 @@ export const ToolWeapons = {
         const hitY = (shooter.y - 10) + Math.sin(angle) * weapon.range;
 
         // Check for targets (koalas)
+        let hitAny = false;
         for (const team of this.teams) {
             for (const target of team.koalas) {
                 if (!target.isAlive || target === shooter) continue;
@@ -29,11 +30,12 @@ export const ToolWeapons = {
                 const dist = Math.hypot(target.x - hitX, target.y - hitY);
                 if (dist < weapon.range + 10) {
                     // HIT! (double damage crate buff applies to melee too)
-                    const damage = weapon.damage * this.getDamageMultiplier();
+                    const damage = Math.round(weapon.damage * this.getDamageMultiplier());
                     if (damage > 0) {
                         target.takeDamage(damage);
                         this.createFloatingText(target.x, target.y - 40, `-${damage}`, '#ff5544');
                         shooter.damageDealt = (shooter.damageDealt || 0) + damage;
+                        hitAny = true;
                     }
 
                     // Knockback direction depends on the weapon:
@@ -56,6 +58,9 @@ export const ToolWeapons = {
                         kbY = Math.sin(angle) * weapon.knockback;
                     }
                     target.applyKnockback(kbX, kbY, { tumble: !weapon.pushKnockback });
+                    // A no-damage shove (Prod) still owns the kill if they
+                    // drown or fall to their death
+                    target.lastHitBy = shooter;
 
                     this.audioManager.playDamage();
                     // Particle effects for hit
@@ -64,6 +69,8 @@ export const ToolWeapons = {
                 }
             }
         }
+
+        if (hitAny) this.updateTeamHealth();
 
         // Whacking an oil drum sets it off
         this.damageOilDrums(hitX, hitY, weapon.range + 10, weapon.damage || 30);
@@ -88,9 +95,7 @@ export const ToolWeapons = {
         if (this.dom.elements.powerBarContainer) {
             this.dom.elements.powerBarContainer.classList.remove('hidden');
         }
-        if (this.dom.elements.powerFill) {
-            this.dom.elements.powerFill.style.width = '100%'; // Start at full
-        }
+        this.dom.setPowerFill(100); // Start at full
 
         log.debug('Blowtorch activated for', koala.name);
     },
@@ -117,10 +122,7 @@ export const ToolWeapons = {
             koala.blowtorchMeter -= koala.blowtorchDrainRate * dt;
 
             // Update power bar to show remaining meter
-            if (this.dom.elements.powerFill) {
-                const percentage = Math.max(0, (koala.blowtorchMeter / koala.blowtorchMaxMeter) * 100);
-                this.dom.elements.powerFill.style.width = percentage + '%';
-            }
+            this.dom.setPowerFill((koala.blowtorchMeter / koala.blowtorchMaxMeter) * 100);
 
             if (koala.blowtorchMeter <= 0) {
                 // Meter depleted - end turn
@@ -150,12 +152,17 @@ export const ToolWeapons = {
                 const dirX = dx / dist;
                 const dirY = dy / dist;
 
-                // Move koala toward mouse
+                // Move koala toward mouse. The torch carries the koala, so
+                // gravity mustn't pull against it and the dig isn't a "fall".
                 const moveSpeed = koala.blowtorchSpeed * dt;
                 const oldX = koala.x;
                 const oldY = koala.y;
                 koala.x += dirX * moveSpeed;
                 koala.y += dirY * moveSpeed;
+                koala.vx = 0;
+                koala.vy = 0;
+                koala.peakY = koala.y;
+                koala.fallDistance = 0;
 
                 // Update facing direction
                 koala.facingLeft = dx < 0;
@@ -213,9 +220,7 @@ export const ToolWeapons = {
         if (this.dom.elements.powerBarContainer) {
             this.dom.elements.powerBarContainer.classList.add('hidden');
         }
-        if (this.dom.elements.powerFill) {
-            this.dom.elements.powerFill.style.width = '0%';
-        }
+        this.dom.setPowerFill(0);
 
         this.startRetreat();
     },
@@ -292,8 +297,9 @@ export const ToolWeapons = {
         // CRITICAL: Verify the drop position is actually in open air
         // Use bounding box check to handle small empty pixels in terrain
 
-        // Define the maximum scan depth - go to just above water level
-        const waterLevel = this.worldHeight - 80;
+        // Define the maximum scan depth - go to just above the (possibly
+        // sudden-death-risen) water
+        const waterLevel = Math.min(this.waterLevel ?? this.worldHeight, this.worldHeight) - 80;
 
         if (!isAreaClear(targetX, dropY)) {
             let foundClear = false;
@@ -318,10 +324,11 @@ export const ToolWeapons = {
                 }
             }
 
-            // If STILL nothing found, log an error - teleport location is completely blocked
+            // Completely blocked column: refuse (no ammo spent) rather than
+            // drop the koala inside rock
             if (!foundClear) {
-                console.error(`[Teleport] ERROR: No clear space found anywhere at X=${targetX}!`);
-                dropY = waterLevel - 100;
+                log.debug(`Cannot teleport: no clear space at X=${targetX}`);
+                return false;
             }
         }
 
@@ -334,6 +341,10 @@ export const ToolWeapons = {
         koala.vx = 0;
         koala.vy = 0;
         koala.onGround = false;
+        // Fall damage is measured from the new drop point, not the old spot
+        koala.peakY = dropY;
+        koala.fallDistance = 0;
+        koala.maxFallDistance = 0;
 
         // Reset spawn timer so they can fall immediately (no anti-gravity on teleport)
         koala.spawnTimer = 0;
@@ -351,6 +362,7 @@ export const ToolWeapons = {
         this.scheduleDelayedAction(500, () => {
             if (this.turnManager.turnCounter === teleportTurn) this.processDamage();
         });
+        return true;
     },
 
     /**
@@ -416,12 +428,20 @@ export const ToolWeapons = {
      * Variants: napalm (missiles seed fire) and mine strike (drops live mines).
      */
     executeAirstrike(targetX, targetY, weapon) {
-        const missileCount = weapon.missiles || 5;
-        const spread = 150; // Total spread width
-        const spacing = spread / (missileCount - 1);
+        const missileCount = Math.max(1, weapon.missiles || 5);
+        const spread = missileCount > 1 ? 150 : 0; // Total spread width
+        const spacing = missileCount > 1 ? spread / (missileCount - 1) : 0;
         const startX = targetX - spread / 2;
+        const DROP_INTERVAL = 200; // ms between drops
 
         this.phase = 'projectile';
+        // Grace covers the whole staggered drop so the phase can't end (and
+        // retreat start) between two drops
+        this.projectileGraceTimer = Math.max(this.projectileGraceTimer || 0,
+            (missileCount - 1) * DROP_INTERVAL / 1000 + 0.3);
+        // Delayed drops belong to this turn only
+        const strikeTurn = this.turnManager.turnCounter;
+        const stillThisTurn = () => !this.isGameOver && this.turnManager.turnCounter === strikeTurn;
 
         // Mine strike: parachute live mines instead of missiles
         if (weapon.dropsMines) {
@@ -429,7 +449,11 @@ export const ToolWeapons = {
             // an isGameOver bail-out could cut short on one client only
             const rand = this.makeSubRandom();
             const spawnMine = (index) => {
-                if (this.isGameOver) return;
+                if (!stillThisTurn()) return;
+                // Draw both rolls every time (stream stays aligned whatever
+                // the scheme fixes) — same discipline as spawnLandmine
+                const fuseRoll = 1.5 + rand() * 1.5;
+                const dudRoll = rand();
                 const mineX = startX + (index * spacing);
                 const proj = this.weaponManager.createProjectileFor(weapon, mineX, 50, Math.PI / 2, 0.2);
                 if (proj) {
@@ -441,19 +465,20 @@ export const ToolWeapons = {
                     // down, so you target upwind of where you want them
                     proj.affectedByWind = true;
                     proj.triggeredByProximity = true;
-                    proj.triggerDelay = 3;
+                    // Scheme mine settings apply to strike mines too
+                    proj.triggerDelay = this.scheme?.mineDelay === -1 || this.scheme?.mineDelay === undefined
+                        ? fuseRoll : this.scheme.mineDelay;
                     proj.timer = 3;
                     proj.timerStarted = false;
-                    proj.isDud = rand() < 0.15;
+                    proj.isDud = dudRoll < (this.scheme?.mineDudChance ?? 0.15);
                     this.projectiles.push(proj);
                 }
                 this.audioManager.playMissileDrop();
-                if (this.phase !== 'projectile') this.phase = 'projectile';
             };
 
             spawnMine(0);
             for (let i = 1; i < missileCount; i++) {
-                this.scheduleDelayedAction(i * 200, () => spawnMine(i));
+                this.scheduleDelayedAction(i * DROP_INTERVAL, () => spawnMine(i));
             }
             this.centerCameraOn(targetX, targetY);
             return;
@@ -468,48 +493,22 @@ export const ToolWeapons = {
             const missileX = startX + (index * spacing);
             const missileY = 50; // Start from top of world
 
-            // Create a proper Projectile instance (using pool if available)
-            let proj = this.getProjectileFromPool();
-
-            if (proj) {
-                // Reuse pooled projectile
-                proj.x = missileX;
-                proj.y = missileY;
-                proj.vx = 0;
-                proj.vy = 300; // Fall downward
-                proj.type = 'airstrike';
-                proj.weapon = weapon;
-                proj.gravityMultiplier = 0.5;
-                // WA-style: missiles are blown off course by the wind
-                proj.affectedByWind = true;
-                proj.bounces = false;
-                proj.timer = null;
-                proj.timerStarted = false;
-                proj.timeOnGround = 0;
-                proj.bounceCount = 0;
-                proj.triggeredByProximity = false;
-                proj.isTriggered = false;
-                proj.triggerTimer = 0;
-                proj.stationary = false;
-                proj.destroyed = false;
-                proj.shooter = null;
-                proj.rotation = Math.PI / 2; // Point downward
-            } else {
-                // Pool empty, create new
-                proj = new Projectile({
-                    x: missileX,
-                    y: missileY,
-                    vx: 0,
-                    vy: 300, // Fall downward
-                    type: 'airstrike',
-                    weapon: weapon,
-                    gravityMultiplier: 0.5,
-                    affectedByWind: true, // WA-style: wind blows missiles off course
-                    bounces: false
-                });
-                // Override rotation to point downward
-                proj.rotation = Math.PI / 2;
-            }
+            // Create a proper Projectile instance (using pool if available);
+            // reset() clears every field a pooled pellet/sheep/homing shell had
+            const opts = {
+                x: missileX,
+                y: missileY,
+                vx: 0,
+                vy: 300, // Fall downward
+                type: 'airstrike',
+                weapon: weapon,
+                gravityMultiplier: 0.5,
+                affectedByWind: true, // WA-style: wind blows missiles off course
+                bounces: false,
+                rotation: Math.PI / 2 // Point downward
+            };
+            const pooled = this.getProjectileFromPool();
+            const proj = pooled ? pooled.reset(opts) : new Projectile(opts);
 
             // Per-missile effect seed for impact-time fire scatter (napalm)
             proj.effectSeed = Math.floor(strikeRand() * 0xFFFFFFFF);
@@ -527,15 +526,8 @@ export const ToolWeapons = {
         // Schedule remaining missiles
         for (let i = 1; i < missileCount; i++) {
             // Stagger the missiles slightly using delayed action
-            this.scheduleDelayedAction(i * 200, () => {
-                // Only spawn if game is still active
-                if (!this.isGameOver) {
-                    spawnMissile(i);
-                    // Ensure phase stays as projectile while missiles are still falling
-                    if (this.phase !== 'projectile') {
-                        this.phase = 'projectile';
-                    }
-                }
+            this.scheduleDelayedAction(i * DROP_INTERVAL, () => {
+                if (stillThisTurn()) spawnMissile(i);
             });
         }
 
@@ -559,13 +551,13 @@ export const ToolWeapons = {
         // early isGameOver bail-out on one client can't skew the shared stream
         const rand = this.makeSubRandom();
         const spawnOffset = 30;
+        const burstTurn = this.turnManager.turnCounter;
 
         const fireOne = () => {
-            if (this.isGameOver) return;
+            if (this.isGameOver || this.turnManager.turnCounter !== burstTurn || !koala.isAlive) return;
             const spread = (rand() - 0.5) * (weapon.burstSpread || 0);
             const shotAngle = angle + spread;
-            const spawnX = koala.x + Math.cos(shotAngle) * spawnOffset;
-            const spawnY = (koala.y - 10) + Math.sin(shotAngle) * spawnOffset;
+            const { x: spawnX, y: spawnY } = this.muzzlePoint(koala, shotAngle, spawnOffset);
 
             const projectile = this.weaponManager.createProjectileFor(weapon, spawnX, spawnY, shotAngle, 1.0);
             if (projectile) {
@@ -585,11 +577,6 @@ export const ToolWeapons = {
                 vx: Math.cos(shotAngle) * 80, vy: Math.sin(shotAngle) * 80,
                 color: '#ffdd66', size: 3, lifetime: 0.1, time: 0
             });
-
-            // Keep the phase pinned while the burst is still going
-            if (this.phase !== 'projectile') {
-                this.phase = 'projectile';
-            }
         };
 
         fireOne();
@@ -626,6 +613,10 @@ export const ToolWeapons = {
         koala.drillTimer -= dt;
         const move = koala.drillSpeed * dt;
         koala.y += move;
+        koala.vx = 0;
+        koala.vy = 0;
+        koala.peakY = koala.y;
+        koala.fallDistance = 0;
         koala.drillAccum += move;
 
         // Carve every few pixels of descent
@@ -702,6 +693,13 @@ export const ToolWeapons = {
         const koala = state.koala;
         const weapon = state.weapon;
 
+        // Pilot already dead (drowned, killed by a blast mid-dash): the dash
+        // just ends — no second death, grave or blast
+        if (!koala.isAlive) {
+            this.kamikazeState = null;
+            return;
+        }
+
         const move = (weapon.dashSpeed || 480) * dt;
         koala.x += state.dirX * move;
         koala.y += state.dirY * move;
@@ -734,12 +732,13 @@ export const ToolWeapons = {
                 if (!target.isAlive || target === koala || state.hitVictims.has(target)) continue;
                 if (Math.hypot(target.x - koala.x, target.y - koala.y) < 28) {
                     state.hitVictims.add(target);
-                    const dmg = (weapon.dashDamage || 30) * this.getDamageMultiplier();
+                    const dmg = Math.round((weapon.dashDamage || 30) * this.getDamageMultiplier());
                     target.takeDamage(dmg);
                     target.applyKnockback(state.dirX * 400, -300);
                     this.createFloatingText(target.x, target.y - 40, `-${dmg}`, '#ff5544');
                     koala.damageDealt = (koala.damageDealt || 0) + dmg;
                     this.audioManager.playDamage();
+                    this.updateTeamHealth();
                 }
             }
         }
@@ -782,9 +781,12 @@ export const ToolWeapons = {
         const rand = this.makeSubRandom();
         const meteorDef = this.weaponManager.getSubMunition('meteor');
         const count = weapon.meteorCount || 14;
+        const METEOR_INTERVAL = 280; // ms
+        this.projectileGraceTimer = (count - 1) * METEOR_INTERVAL / 1000 + 0.3;
+        const stormTurn = this.turnManager.turnCounter;
 
         const spawnMeteor = () => {
-            if (this.isGameOver) return;
+            if (this.isGameOver || this.turnManager.turnCounter !== stormTurn) return;
             const x = rand() * this.worldWidth;
             const proj = this.weaponManager.createProjectileFor(meteorDef, x, 20, Math.PI / 2, 1.0);
             if (proj) {
@@ -793,14 +795,11 @@ export const ToolWeapons = {
                 this.projectiles.push(proj);
             }
             this.audioManager.playMissileDrop();
-            if (this.phase !== 'projectile') {
-                this.phase = 'projectile';
-            }
         };
 
         spawnMeteor();
         for (let i = 1; i < count; i++) {
-            this.scheduleDelayedAction(i * 280, spawnMeteor);
+            this.scheduleDelayedAction(i * METEOR_INTERVAL, spawnMeteor);
         }
 
         this.addScreenShake(6, 0.6);

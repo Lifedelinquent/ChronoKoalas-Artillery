@@ -55,11 +55,21 @@ export class TurnManager extends EventEmitter {
         this.roundNumber = 1;
         this.lastTeamIndex = -1;
         this.turnCounter = 0;
+        this.damageProcessed = false;
+    }
+
+    /** Write the turn clock only when the shown whole second changes. */
+    setTimerText(el, seconds) {
+        const secs = Math.ceil(seconds);
+        if (el._shownSecs === secs) return;
+        el._shownSecs = secs;
+        el.textContent = secs;
     }
 
     startTurn() {
         this.phase = 'aiming';
         this.turnCounter++;
+        this.damageProcessed = false;
         this.game.stats?.onTurnStart();
 
         // Online, the controls change hands here: whatever the previous
@@ -79,7 +89,7 @@ export class TurnManager extends EventEmitter {
         // Update timer display
         const timerEl = this.game.dom.elements.turnTimer;
         if (timerEl) {
-            timerEl.textContent = Math.ceil(this.turnTimer);
+            this.setTimerText(timerEl, this.turnTimer);
             timerEl.classList.remove('low-time', 'retreat-mode');
         }
 
@@ -276,10 +286,17 @@ export class TurnManager extends EventEmitter {
     }
 
     processDamage() {
+        // Once per turn: a timeout racing a tool's own end-of-turn (blowtorch,
+        // rope, a dying active koala) must not poison / advance twice
+        if (this.damageProcessed) return;
+        this.damageProcessed = true;
+
         // Sudden death tightens the screws each turn (poison + rising water)
         // before we tally up who died this turn.
         if (this.suddenDeathActive) {
-            this.applySuddenDeathEscalation();
+            // Poison is nobody's kill (not the player whose turn just ended)
+            if (this.game.stats) this.game.stats.withoutAttacker(() => this.applySuddenDeathEscalation());
+            else this.applySuddenDeathEscalation();
         }
 
         // Koalas at 0 HP die via the WA-style self-destruct sequence
@@ -317,20 +334,30 @@ export class TurnManager extends EventEmitter {
         // advance a second time
         if (this.settleForTurn !== this.turnCounter) return;
 
-        const waterLevel = this.game.waterLevel;
-        const allSettled = this.game.teams.every(team =>
+        const game = this.game;
+        const waterLevel = game.waterLevel;
+        const allSettled = game.teams.every(team =>
             team.koalas.every(k =>
                 !k.isAlive ||
                 (!k.isDying && k.health > 0 && (k.onGround || k.y > waterLevel))
             )
-        );
+        ) &&
+            // Chain reactions still going: flying debris/mines, the death-cam
+            // linger, or a drum whose fuse is burning
+            !game.hasBlockingProjectiles() &&
+            !game.deathHoldActive() &&
+            !game.oilDrums.some(d => d.detonated || d.igniteTimer > 0);
 
         this.settleWaitElapsed = (this.settleWaitElapsed || 0) + 0.25;
 
         // Generous timeout: death explosions can chain (koala → mine → drum
         // → another koala), and deaths now play one at a time under the
         // death-cam, so each adds its own fuse + linger
-        if (allSettled || this.settleWaitElapsed > 12) {
+        const timedOut = !allSettled && this.settleWaitElapsed > 12;
+        if (allSettled || timedOut) {
+            // Out of time: koalas still waiting to die go now, so the alive
+            // tally below is final and no 0-HP koala gets a turn
+            if (timedOut) game.finishPendingDeaths();
             this.applyFallDamage();
 
             // Late fall damage / drowning kills go through the death
@@ -378,7 +405,7 @@ export class TurnManager extends EventEmitter {
         // Update UI
         const timerEl = this.game.dom.elements.turnTimer;
         if (timerEl) {
-            timerEl.textContent = Math.ceil(this.turnTimer);
+            this.setTimerText(timerEl, this.turnTimer);
 
             if (this.turnTimer <= 5 && !timerEl.classList.contains('low-time')) {
                 timerEl.classList.add('low-time');
@@ -404,7 +431,7 @@ export class TurnManager extends EventEmitter {
         const timerEl = this.game.dom.elements.turnTimer;
         if (timerEl) {
             timerEl.classList.add('retreat-mode');
-            timerEl.textContent = Math.ceil(this.retreatTimer);
+            this.setTimerText(timerEl, this.retreatTimer);
         }
 
         log.debug('🏃 Retreat phase started!');
@@ -419,9 +446,7 @@ export class TurnManager extends EventEmitter {
 
         // Update UI
         const timerEl = this.game.dom.elements.turnTimer;
-        if (timerEl) {
-            timerEl.textContent = Math.ceil(this.retreatTimer);
-        }
+        if (timerEl) this.setTimerText(timerEl, this.retreatTimer);
 
         // End retreat when time is up
         if (this.retreatTimer <= 0) {

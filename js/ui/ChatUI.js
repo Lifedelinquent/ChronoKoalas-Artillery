@@ -8,6 +8,7 @@
  */
 
 import { TEAM_COLORS } from '../utils/TeamColors.js';
+import { safeColor } from '../utils/Sanitize.js';
 
 const MAX_LINES = 60;
 const GAME_LINE_SECONDS = 9;
@@ -20,7 +21,8 @@ export class ChatUI {
         this.gameLog = document.getElementById('game-chat-log');
         this.gameInput = document.getElementById('game-chat-input');
 
-        networkManager.on('chatMessage', (msg) => this.add(msg));
+        // A remote line is never a system notice, whatever it claims
+        networkManager.on('chatMessage', (msg) => this.add({ ...msg, system: false }));
 
         this.lobbyInput?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') this.sendFrom(this.lobbyInput);
@@ -58,7 +60,7 @@ export class ChatUI {
             if (!msg.system) {
                 const name = document.createElement('strong');
                 name.textContent = (msg.spectator ? '👀 ' : '') + (msg.name || 'Player') + ': ';
-                if (msg.color) name.style.color = TEAM_COLORS[msg.color] || msg.color;
+                if (msg.color) name.style.color = TEAM_COLORS[msg.color] || safeColor(msg.color, '');
                 line.appendChild(name);
             }
             line.appendChild(document.createTextNode(String(msg.message || '').slice(0, 200)));

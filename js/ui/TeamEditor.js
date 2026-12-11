@@ -5,7 +5,7 @@
  */
 
 import {
-    HATS, GRAVES, VOICES, DANCES, loadTeams, saveTeams, sanitizeStyle, defaultStyle
+    HATS, GRAVES, VOICES, DANCES, loadTeams, saveTeams, sanitizeStyle, defaultStyle, newTeamId
 } from '../utils/TeamStyles.js';
 import { drawHat, drawGrave, applyDancePose } from '../engine/Cosmetics.js';
 import { drawKoalaRig, staticPose } from '../engine/KoalaRig.js';
@@ -74,7 +74,7 @@ export class TeamEditor {
         const add = el('button', 'team-list-add', '＋ New team');
         add.addEventListener('click', () => {
             const t = defaultStyle();
-            t.id = 'team_' + Date.now().toString(36);
+            t.id = newTeamId();
             t.name = `Team ${teams.length + 1}`;
             t.koalaNames = ['Bluey', 'Bingo', 'Muffin', 'Socks'];
             teams.push(t);
@@ -118,7 +118,9 @@ export class TeamEditor {
                     team[key] = o.id;
                     this.persist();
                     preview?.(o);
-                    this.render();
+                    // Just move the highlight (the live preview redraws
+                    // itself) — no need to rebuild the whole modal
+                    for (const other of wrap.children) other.classList.toggle('selected', other === b);
                 });
                 wrap.appendChild(b);
             }
@@ -134,9 +136,12 @@ export class TeamEditor {
 
         // ---- Preview + actions ----
         const side = el('div', 'team-side');
-        this.previewCanvas = el('canvas', 'team-preview');
-        this.previewCanvas.width = 220;
-        this.previewCanvas.height = 180;
+        // Keep the same preview canvas across re-renders
+        if (!this.previewCanvas) {
+            this.previewCanvas = el('canvas', 'team-preview');
+            this.previewCanvas.width = 220;
+            this.previewCanvas.height = 180;
+        }
         side.appendChild(this.previewCanvas);
 
         const useBtn = el('button', 'menu-btn primary small', team.id === active ? '✓ Active team' : 'Use this team');

@@ -665,6 +665,8 @@ body.touch-mode #active-weapon-card { bottom: auto; top: 86px; left: 12px; paddi
 body.touch-mode .active-weapon-hint { display: none; }
 body.touch-mode #power-bar-container { bottom: 170px; }
 body.touch-mode #global-audio-controls { bottom: auto; top: 86px; right: 12px; padding: 6px 10px; }
+/* The controls sit at the top in touch mode: open the mixer downward */
+body.touch-mode #sound-mixer-panel { bottom: auto; top: calc(100% + 12px); max-height: calc(100dvh - 140px); overflow-y: auto; }
 body.touch-mode #team-health { top: 140px; }
 body.touch-mode #game-chat { bottom: 200px; }
 body.touch-mode #tutorial-panel { top: 150px; }
@@ -707,7 +709,7 @@ body.touch-mode #tutorial-panel { top: 150px; }
 .campaign-stars { color: var(--accent-gold); letter-spacing: 2px; }
 
 /* ---------- Small screens ---------- */
-@media (max-width: 760px) {
+@media (max-width: 768px) {
     .menu-container { padding: 1.25rem; }
     .menu-btn { padding: 0.9rem 1.2rem; font-size: 1.35rem; }
     .menu-buttons { gap: 0.9rem; }
@@ -776,7 +778,6 @@ body.touch-mode #tutorial-panel { top: 150px; }
     background: rgba(0, 0, 0, 0.5);
     padding: 8px 12px;
     border-radius: 20px;
-    backdrop-filter: blur(5px);
     color: #7ee08a;
     white-space: nowrap;
 }

@@ -136,9 +136,13 @@ export class SchemeEditor {
             const clash = getPresetSchemes().some(p => p.name.toLowerCase() === name.toLowerCase());
             this.scheme.name = clash ? `${name} (Custom)` : name;
             if (nameInput) nameInput.value = this.scheme.name;
-            saveCustomScheme(this.scheme);
+            if (!saveCustomScheme(this.scheme)) {
+                this.flashStatus('⚠️ Could not save — browser storage is full or blocked');
+                return;
+            }
             this.flashStatus(`💾 Saved "${this.scheme.name}"`);
             if (this.onSchemesChanged) this.onSchemesChanged();
+            this.refreshHeader(); // the new scheme appears under Load Preset
         });
     }
 
@@ -156,7 +160,8 @@ export class SchemeEditor {
      */
     render() {
         this.body.innerHTML = '';
-        this.body.appendChild(this.renderHeader());
+        this.headerEl = this.renderHeader();
+        this.body.appendChild(this.headerEl);
 
         const grid = document.createElement('div');
         grid.className = 'scheme-sections';
@@ -165,7 +170,24 @@ export class SchemeEditor {
         }
         this.body.appendChild(grid);
 
-        this.body.appendChild(this.renderWeaponsSection());
+        this.weaponsEl = this.renderWeaponsSection();
+        this.body.appendChild(this.weaponsEl);
+    }
+
+    /** Rebuild only the header (name + Load Preset list). */
+    refreshHeader() {
+        if (!this.headerEl) return this.render();
+        const fresh = this.renderHeader();
+        this.headerEl.replaceWith(fresh);
+        this.headerEl = fresh;
+    }
+
+    /** Rebuild only the weapons table (quick-fill buttons). */
+    refreshWeapons() {
+        if (!this.weaponsEl) return this.render();
+        const fresh = this.renderWeaponsSection();
+        this.weaponsEl.replaceWith(fresh);
+        this.weaponsEl = fresh;
     }
 
     /**
@@ -226,11 +248,16 @@ export class SchemeEditor {
         const delBtn = document.createElement('button');
         delBtn.className = 'menu-btn danger small scheme-delete-btn';
         delBtn.textContent = '🗑 Delete Saved';
+        delBtn.disabled = !customs.some(s => s.name === this.scheme.name);
+        delBtn.title = delBtn.disabled ? 'No saved scheme with this name' : 'Delete the saved scheme with this name';
         delBtn.addEventListener('click', () => {
-            deleteCustomScheme(this.scheme.name);
+            if (!deleteCustomScheme(this.scheme.name)) {
+                this.flashStatus(`No saved scheme named "${this.scheme.name}"`);
+                return;
+            }
             this.flashStatus(`🗑 Deleted "${this.scheme.name}"`);
             if (this.onSchemesChanged) this.onSchemesChanged();
-            this.render();
+            this.refreshHeader();
         });
         header.appendChild(delBtn);
 
@@ -342,7 +369,7 @@ export class SchemeEditor {
             btn.textContent = qb.label;
             btn.addEventListener('click', () => {
                 qb.apply();
-                this.render();
+                this.refreshWeapons();
             });
             quick.appendChild(btn);
         }
@@ -381,7 +408,11 @@ export class SchemeEditor {
         const icon = document.createElement('span');
         icon.className = 'scheme-weapon-icon';
         if (WEAPON_SPRITES.includes(id)) {
-            icon.innerHTML = `<img src="assets/weapon_${id}.png" alt="${def.name}">`;
+            const img = document.createElement('img');
+            img.src = `assets/weapon_${id}.png`;
+            img.alt = def.name;
+            img.loading = 'lazy';
+            icon.appendChild(img);
         } else {
             icon.textContent = def.icon || '❓';
         }

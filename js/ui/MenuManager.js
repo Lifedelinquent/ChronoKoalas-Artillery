@@ -2,6 +2,7 @@
  * Menu Manager - Handles UI screens and transitions
  */
 
+import { safeImageUrl } from '../utils/Sanitize.js';
 import { MapManager } from '../utils/MapManager.js';
 import { globalAudioManager } from '../engine/AudioManager.js';
 import { SchemeEditor } from './SchemeEditor.js';
@@ -386,10 +387,17 @@ export class MenuManager {
             };
         }
 
-        // Function to render the map list
+        // Function to render the map list. Renders can overlap (initial
+        // render + a delete): only the newest one may touch the DOM, and the
+        // selected map is kept by name across re-renders.
+        let renderToken = 0;
         const renderMapList = async () => {
+            const token = ++renderToken;
+            const selectedName = list.querySelector('.map-card.selected')?.dataset.mapName ?? null;
+
             // Get fresh map list from storage
             const currentMaps = await MapManager.getAllMaps();
+            if (token !== renderToken) return;
 
             // Update the maps array reference
             maps.length = 0;
@@ -402,19 +410,49 @@ export class MenuManager {
                 list.appendChild(defaultCard);
             }
 
-            // Populate custom maps
+            // Populate custom maps. Built from DOM nodes (names and images
+            // come from imported files: never interpolated into HTML/CSS).
+            let reselected = false;
             currentMaps.forEach((map, index) => {
                 const card = document.createElement('div');
                 card.className = 'map-card';
                 card.dataset.mapId = index;
-                card.dataset.mapName = map.name;
-                card.innerHTML = `
-                    <div class="map-preview" style="background-image: url(${map.terrain})"></div>
-                    <span class="map-name">${map.name}</span>
-                    <button class="map-delete-btn" data-map-name="${map.name}" title="Delete Map">🗑️</button>
-                `;
+                card.dataset.mapName = String(map.name ?? '');
+
+                const preview = document.createElement('div');
+                preview.className = 'map-preview';
+                const url = safeImageUrl(map.thumbnail) || safeImageUrl(map.terrain);
+                if (url) preview.style.backgroundImage = `url("${url}")`;
+                const name = document.createElement('span');
+                name.className = 'map-name';
+                name.textContent = String(map.name ?? '');
+                const del = document.createElement('button');
+                del.className = 'map-delete-btn';
+                del.dataset.mapName = String(map.name ?? '');
+                del.title = 'Delete Map';
+                del.textContent = '🗑️';
+                card.append(preview, name, del);
+
+                if (selectedName !== null && card.dataset.mapName === selectedName) {
+                    card.classList.add('selected');
+                    reselected = true;
+                }
                 list.appendChild(card);
+
+                // Older saved maps have no small preview yet: make one once
+                if (!map.thumbnail) {
+                    MapManager.makeThumbnail(map.terrain).then(thumb => {
+                        if (!thumb) return;
+                        map.thumbnail = thumb;
+                        preview.style.backgroundImage = `url("${thumb}")`;
+                        MapManager.saveMap(map).catch(() => {});
+                    });
+                }
             });
+            // The selected map was deleted: fall back to the default map
+            if (selectedName !== null && !reselected) {
+                list.querySelector('[data-map-id="default"]')?.classList.add('selected');
+            }
         };
 
         // Initial render

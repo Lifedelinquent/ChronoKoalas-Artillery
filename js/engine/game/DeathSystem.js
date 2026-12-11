@@ -31,7 +31,8 @@ export const DeathSystem = {
                 if (koala.isDying) {
                     koala.dyingTimer -= dt;
                     if (koala.dyingTimer <= 0) this.explodeKoala(koala);
-                } else if (!anyoneDying && koala.health <= 0) {
+                } else if (!anyoneDying && this.deathCamTimer <= 0 && koala.health <= 0) {
+                    // (the previous blast's death-cam linger plays out first)
                     koala.isDying = true;
                     koala.dyingTimer = 0.9;
                     anyoneDying = true;
@@ -40,6 +41,25 @@ export const DeathSystem = {
                 }
             }
         }
+    },
+
+    /**
+     * Settle-wait timeout: any koala still at 0 HP (or mid-panic) dies on
+     * the spot, quietly — no further blast to chain into a turn that's over.
+     */
+    finishPendingDeaths() {
+        for (const team of this.teams) {
+            for (const koala of team.koalas) {
+                if (!koala.isAlive || (!koala.isDying && koala.health > 0)) continue;
+                koala.isDying = false;
+                koala.die();
+                koala.vanished = true;
+                this.createDeathEffect(koala);
+                this.graves.push({ x: koala.x, y: koala.y + koala.height / 2, vy: 0, falling: true, style: koala.team?.style?.grave });
+            }
+        }
+        this.deathCamTimer = 0;
+        this.updateTeamHealth();
     },
 
     explodeKoala(koala) {

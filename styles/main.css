@@ -296,7 +296,12 @@ body {
     background: var(--panel-bg);
     border-radius: 20px;
     padding: 40px;
-    min-width: 600px;
+    /* Fits phones and short screens: never wider than the viewport, and
+       scrolls instead of clipping */
+    min-width: min(600px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
     backdrop-filter: blur(10px);
 }
 
@@ -565,7 +570,6 @@ body {
     background: rgba(0, 0, 0, 0.6);
     padding: 8px 12px;
     border-radius: 20px;
-    backdrop-filter: blur(5px);
 }
 
 .wind-icon {
@@ -622,6 +626,7 @@ body {
     left: 50%;
     width: 0;
     border-radius: 7px;
+    overflow: hidden; /* clips the sliding chevron strip */
     transition: width 0.3s ease, left 0.3s ease, background 0.3s ease;
     z-index: 1;
 }
@@ -642,8 +647,9 @@ body {
 #wind-fill::after {
     content: '';
     position: absolute;
-    inset: 0;
-    border-radius: 7px;
+    /* One stripe period wider on each side, so sliding it by a period
+       (a transform, composited) looks like an endless scroll */
+    inset: 0 -16px;
     background: repeating-linear-gradient(
         -60deg,
         transparent 0 5px,
@@ -653,8 +659,14 @@ body {
 }
 
 #wind-fill.wind-left-fill::after {
-    animation: wind-stripes var(--wind-stripe-duration, 1s) linear infinite;
-    transform: scaleX(-1); /* Mirror so chevrons stream leftward */
+    /* Mirrored slant, streaming leftward */
+    background: repeating-linear-gradient(
+        60deg,
+        transparent 0 5px,
+        rgba(255, 255, 255, 0.55) 5px 8px
+    );
+    background-size: 16px 100%;
+    animation: wind-stripes var(--wind-stripe-duration, 1s) linear infinite reverse;
 }
 
 #wind-fill.wind-right-fill::after {
@@ -662,8 +674,8 @@ body {
 }
 
 @keyframes wind-stripes {
-    from { background-position-x: 0; }
-    to { background-position-x: 16px; }
+    from { transform: translateX(-16px); }
+    to { transform: translateX(0); }
 }
 
 /* Gust pulse when the wind changes each turn */
@@ -690,7 +702,6 @@ body {
     background: rgba(0, 0, 0, 0.5);
     padding: 8px 15px;
     border-radius: 20px;
-    backdrop-filter: blur(5px);
 }
 
 #zoom-level {
@@ -732,8 +743,7 @@ body {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    background: rgba(0, 0, 0, 0.75);
-    backdrop-filter: blur(10px);
+    background: rgba(8, 10, 16, 0.88);
     border: 2px solid rgba(255, 255, 255, 0.15);
     box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
     padding: 8px 10px;
@@ -767,6 +777,9 @@ body {
     transform: translateX(-50%) translateY(140%);
     opacity: 0;
     pointer-events: none;
+    /* Fully out of the render tree once the slide-out has finished */
+    visibility: hidden;
+    transition: transform 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275), opacity 0.4s, visibility 0s linear 0.4s;
 }
 
 #weapon-bar.faded {
@@ -786,7 +799,6 @@ body {
     flex-direction: column;
     gap: 4px;
     background: rgba(0, 0, 0, 0.75);
-    backdrop-filter: blur(10px);
     border: 2px solid rgba(255, 255, 255, 0.15);
     border-radius: 12px;
     padding: 10px 14px;
@@ -794,7 +806,8 @@ body {
     box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
     cursor: pointer;
     transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    z-index: 9999;
+    /* Above the HUD (1000), below modals (2000+) */
+    z-index: 1500;
     user-select: none;
 }
 
@@ -954,15 +967,19 @@ body {
 
 #power-fill {
     height: 100%;
-    width: 0%;
+    width: 100%;
     background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c);
-    transition: width 0.05s linear;
+    /* JS sets scaleX (DOMCache.setPowerFill): composited, no per-frame layout */
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 0.05s linear;
+    will-change: transform;
 }
 
 /* Locked-in (armed) state: power is committed and waiting for the fire click */
 #power-bar-container.locked #power-bar {
     border-color: #ffd54a;
-    box-shadow: 0 0 14px rgba(255, 213, 74, 0.85);
+    box-shadow: 0 0 16px rgba(255, 213, 74, 0.9);
     animation: power-lock-pulse 0.9s ease-in-out infinite;
 }
 
@@ -971,9 +988,10 @@ body {
     transition: none;
 }
 
+/* Pulses opacity (compositor-only) instead of re-painting the box-shadow */
 @keyframes power-lock-pulse {
-    0%, 100% { box-shadow: 0 0 10px rgba(255, 213, 74, 0.6); }
-    50%      { box-shadow: 0 0 20px rgba(255, 213, 74, 1); }
+    0%, 100% { opacity: 0.8; }
+    50%      { opacity: 1; }
 }
 
 /* Team Health */
@@ -1032,6 +1050,11 @@ body {
     animation: fadeInUp 0.5s ease-out;
 }
 
+@keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(24px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
 .gameover-container h1 {
     font-family: 'Bangers', cursive;
     font-size: 3.5rem;
@@ -1064,8 +1087,8 @@ body {
     background: rgba(0, 0, 0, 0.6);
     padding: 10px 15px;
     border-radius: 25px;
-    backdrop-filter: blur(5px);
-    z-index: 9999;
+    /* Above the HUD (1000), below modals (2000+) */
+    z-index: 1500;
     border: 1px solid rgba(255, 255, 255, 0.2);
     transition: all 0.3s ease;
 }
@@ -1108,7 +1131,6 @@ body {
     border: 1px solid rgba(255, 255, 255, 0.25);
     border-radius: 12px;
     padding: 14px 16px;
-    backdrop-filter: blur(8px);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 

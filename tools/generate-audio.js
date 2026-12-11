@@ -128,7 +128,7 @@ async function apiPost(url, body, attempt = 1) {
 
 async function generateSfx(name, prompt, duration, outDir, loop) {
     const file = path.join(outDir, `${name}.mp3`);
-    if (fs.existsSync(file)) { console.log(`  ${name} — exists, skipping`); return true; }
+    if (fs.existsSync(file)) { console.log(`  ${name} — exists, skipping`); return 'skipped'; }
     try {
         const body = { text: prompt, duration_seconds: duration, prompt_influence: 0.4 };
         if (loop) body.loop = true;
@@ -153,7 +153,7 @@ async function generateSfx(name, prompt, duration, outDir, loop) {
 
 async function generateVoice(name, text, outDir) {
     const file = path.join(outDir, `voice_${name}.mp3`);
-    if (fs.existsSync(file)) { console.log(`  voice_${name} — exists, skipping`); return true; }
+    if (fs.existsSync(file)) { console.log(`  voice_${name} — exists, skipping`); return 'skipped'; }
     try {
         const buf = await apiPost(`${BASE}/text-to-speech/${KOALA_VOICE_ID}?output_format=mp3_44100_128`, {
             text,
@@ -173,6 +173,7 @@ async function generateVoice(name, text, outDir) {
 async function creditsUsed() {
     try {
         const res = await fetch(`${BASE}/user/subscription`, { headers: { 'xi-api-key': API_KEY } });
+        if (!res.ok) return `unknown (HTTP ${res.status})`;
         const j = await res.json();
         return `${j.character_count}/${j.character_limit}`;
     } catch { return 'unknown'; }
@@ -191,32 +192,38 @@ async function creditsUsed() {
 
     let ok = 0, failed = 0;
     const track = r => (r ? ok++ : failed++);
+    // Rate-limit pause only after a real API call (skipped files cost nothing)
+    const pause = r => (r === 'skipped' ? null : sleep(600));
 
     console.log('\n=== Phase 1: koala voice lines (TTS) ===');
     for (const [name, text] of VOICE_LINES) {
-        track(await generateVoice(name, text, dirs.voice));
-        await sleep(600);
+        const result = await generateVoice(name, text, dirs.voice);
+        track(result);
+        await pause(result);
     }
     console.log(`Credits used: ${await creditsUsed()}`);
 
     console.log('\n=== Phase 2: weapon & world SFX ===');
     for (const [name, prompt, dur] of SFX) {
-        track(await generateSfx(name, prompt, dur, dirs.sfx, false));
-        await sleep(600);
+        const result = await generateSfx(name, prompt, dur, dirs.sfx, false);
+        track(result);
+        await pause(result);
     }
     console.log(`Credits used: ${await creditsUsed()}`);
 
     console.log('\n=== Phase 3: map ambient loops ===');
     for (const [name, prompt, dur] of AMBIENT) {
-        track(await generateSfx(name, prompt, dur, dirs.ambient, true));
-        await sleep(600);
+        const result = await generateSfx(name, prompt, dur, dirs.ambient, true);
+        track(result);
+        await pause(result);
     }
     console.log(`Credits used: ${await creditsUsed()}`);
 
     console.log('\n=== Phase 4: music themes (SFX endpoint loops) ===');
     for (const [name, prompt, dur] of MUSIC) {
-        track(await generateSfx(name, prompt, dur, dirs.music, dur >= 15));
-        await sleep(600);
+        const result = await generateSfx(name, prompt, dur, dirs.music, dur >= 15);
+        track(result);
+        await pause(result);
     }
     console.log(`Credits used: ${await creditsUsed()}`);
 

@@ -78,8 +78,16 @@ export class InputManager {
         window.addEventListener('keyup', this.handleKeyUp);
         this.game.canvas.addEventListener('mousemove', this.handleMouseMove);
         this.game.canvas.addEventListener('mousedown', this.handleMouseDown);
-        this.game.canvas.addEventListener('mouseup', this.handleMouseUp);
+        // On window: a button released outside the canvas must still let go
+        window.addEventListener('mouseup', this.handleMouseUp);
         this.game.canvas.addEventListener('wheel', this.handleWheel);
+
+        // Canvas rect cache: reading getBoundingClientRect on every
+        // mousemove forces a synchronous layout
+        this.canvasRect = null;
+        this.invalidateRect = () => { this.canvasRect = null; };
+        window.addEventListener('resize', this.invalidateRect);
+        window.addEventListener('scroll', this.invalidateRect, true);
 
         // Track window focus to prevent accidental firing
         this.focusTimeout = null;
@@ -88,6 +96,9 @@ export class InputManager {
             // Keys released while the window is unfocused never send keyup:
             // let go of everything so the koala doesn't walk off forever
             this.releaseAllHeld();
+            this.mouse.down = false;
+            this.mouse.rightDown = false;
+            this.mouse.rightUsedBySim = false;
         };
         this.handleFocus = () => {
             // Brief delay before accepting clicks after refocus
@@ -362,6 +373,13 @@ export class InputManager {
 
         const game = this.game;
 
+        // The second shotgun barrel can't be banked across a weapon switch
+        if (game.shotgunShotsRemaining > 0 &&
+            weaponId !== game.weaponManager.currentWeapon?.id) {
+            game.audioManager.playClick();
+            return;
+        }
+
         // Clicking the active blowtorch again ends the turn early
         if (game.phase === 'blowtorch' && weaponId === 'blowtorch') {
             log.debug('Ending blowtorch turn early');
@@ -456,6 +474,9 @@ export class InputManager {
             if (action === 'chat') {
                 if (this.onChat) {
                     e.preventDefault();
+                    // Keys held when the chat box takes focus would never
+                    // see their keyup here — let go of them first
+                    this.releaseAllHeld();
                     this.onChat();
                 }
                 continue;
@@ -474,15 +495,23 @@ export class InputManager {
     }
 
     handleKeyUp(e) {
-        if (this.isTyping(e)) return;
+        // No isTyping() bail-out: a key pressed in the game and released in
+        // a text box must still be let go of (only held actions are sent)
         for (const action of actionsForCode(e.code)) {
             if (this.held[action]) this.dispatch({ t: 'release', a: action });
         }
     }
 
     /** Convert a client (screen) point to world coordinates. */
+    getCanvasRect() {
+        if (!this.canvasRect || this.game.options?.headless) {
+            this.canvasRect = this.game.canvas.getBoundingClientRect();
+        }
+        return this.canvasRect;
+    }
+
     screenToWorld(clientX, clientY) {
-        const rect = this.game.canvas.getBoundingClientRect();
+        const rect = this.getCanvasRect();
         return {
             x: (clientX - rect.left) / this.game.camera.zoom + this.game.camera.x,
             y: (clientY - rect.top) / this.game.camera.zoom + this.game.camera.y
@@ -548,7 +577,7 @@ export class InputManager {
             if (this.simPointer.down) this.dispatch({ t: 'pup' });
         } else if (e.button === 2) {
             this.mouse.rightDown = false;
-            if (!this.mouse.rightHasDragged && !this.mouse.rightUsedBySim &&
+            if (e.target === this.game.canvas && !this.mouse.rightHasDragged && !this.mouse.rightUsedBySim &&
                 this.game.isMyTurn() && (this.game.phase === 'aiming' || this.game.phase === 'retreat')) {
                 this.toggleWeaponMenu();
             }
@@ -570,10 +599,11 @@ export class InputManager {
      */
     zoomAt(screenX, screenY, newZoom) {
         const camera = this.game.camera;
+        if (!Number.isFinite(newZoom)) return; // never let NaN into the camera
         const oldZoom = camera.zoom;
         camera.zoom = Math.max(0.5, Math.min(2, newZoom));
         if (camera.zoom !== oldZoom) {
-            const rect = this.game.canvas.getBoundingClientRect();
+            const rect = this.getCanvasRect();
             const sx = screenX - rect.left;
             const sy = screenY - rect.top;
             const worldX = sx / oldZoom + camera.x;
@@ -734,6 +764,8 @@ export class InputManager {
 
         this.isWeaponMenuOpen = !this.isWeaponMenuOpen;
         this.updateWeaponMenuDOM();
+        // UI listeners (tutorial) — never the simulation
+        if (this.isWeaponMenuOpen) this.game.emit?.('weaponMenuOpened');
     }
 
     closeWeaponMenu() {
@@ -752,13 +784,17 @@ export class InputManager {
         }
 
         const isAimingPhase = this.game.phase === 'aiming' || this.game.phase === 'retreat';
-        if (this.isWeaponMenuOpen && isAimingPhase && this.game.isMyTurn()) {
+        const open = this.isWeaponMenuOpen && isAimingPhase && this.game.isMyTurn();
+        if (!open) this.isWeaponMenuOpen = false;
+        // Called every frame: only touch classList when the state flips
+        if (open === this._menuDomOpen) return;
+        this._menuDomOpen = open;
+        if (open) {
             this.weaponBar.classList.add('open');
             this.weaponBar.classList.remove('minimized', 'faded');
         } else {
             this.weaponBar.classList.remove('open');
             this.weaponBar.classList.add('minimized');
-            this.isWeaponMenuOpen = false;
         }
     }
 
@@ -840,12 +876,11 @@ export class InputManager {
 
     _hidePowerBar() {
         const powerBarContainer = this.game.dom.elements.powerBarContainer;
-        const powerFill = this.game.dom.elements.powerFill;
         if (powerBarContainer) {
             powerBarContainer.classList.add('hidden');
             powerBarContainer.classList.remove('locked');
         }
-        if (powerFill) powerFill.style.width = '0%';
+        this.game.dom.setPowerFill(0);
     }
 
     // ==================== JUMPS ====================
@@ -870,12 +905,14 @@ export class InputManager {
             koala.onGround = false;
             koala.isJumping = true;
             koala.jumpType = 'forward';
+            this.game.emit?.('koalaJumped', { koala, type: 'forward' }); // UI listeners only
             koala.jumpStartTime = this.game.simTime;
         } else if (koala.jumpType === 'forward' &&
             this.game.simTime - koala.jumpStartTime < InputManager.JUMP_CONVERT_WINDOW) {
             // Double-tap: convert into a small backward hop
             koala.vx = koala.facingLeft ? 100 : -100;
             koala.jumpType = 'backward';
+            this.game.emit?.('koalaJumped', { koala, type: 'backward' }); // UI listeners only
         }
     }
 
@@ -897,6 +934,7 @@ export class InputManager {
             koala.onGround = false;
             koala.isJumping = true;
             koala.jumpType = 'high';
+            this.game.emit?.('koalaJumped', { koala, type: 'high' }); // UI listeners only
             koala.jumpStartTime = this.game.simTime;
         } else if (koala.jumpType === 'high' &&
             this.game.simTime - koala.jumpStartTime < InputManager.JUMP_CONVERT_WINDOW) {
@@ -904,6 +942,7 @@ export class InputManager {
             // (see Game.updateKoalaAnimations for the rotation)
             koala.vx = koala.facingLeft ? 165 : -165;
             koala.jumpType = 'backflip';
+            this.game.emit?.('koalaJumped', { koala, type: 'backflip' }); // UI listeners only
             koala.isBackflipping = true;
             koala.backflipRotation = 0;
         }
@@ -919,8 +958,10 @@ export class InputManager {
         clearTimeout(this.focusTimeout);
         this.game.canvas.removeEventListener('mousemove', this.handleMouseMove);
         this.game.canvas.removeEventListener('mousedown', this.handleMouseDown);
-        this.game.canvas.removeEventListener('mouseup', this.handleMouseUp);
+        window.removeEventListener('mouseup', this.handleMouseUp);
         this.game.canvas.removeEventListener('wheel', this.handleWheel);
+        window.removeEventListener('resize', this.invalidateRect);
+        window.removeEventListener('scroll', this.invalidateRect, true);
         if (this.weaponBar && this.handleWeaponClick) {
             this.weaponBar.removeEventListener('click', this.handleWeaponClick);
         }

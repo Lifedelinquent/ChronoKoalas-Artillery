@@ -4,15 +4,24 @@
 
 export class Projectile {
     constructor(options) {
+        this.reset(options);
+    }
+
+    /**
+     * (Re)initialise EVERY field. Pooled projectiles go through here too, so
+     * nothing from a previous life (pellet range, homing target, walker
+     * state, stats origin...) can leak into the next one.
+     */
+    reset(options) {
         this.x = options.x;
         this.y = options.y;
-        this.vx = options.vx;
-        this.vy = options.vy;
+        this.vx = options.vx ?? 0;
+        this.vy = options.vy ?? 0;
 
         this.type = options.type;
         this.weapon = options.weapon;
 
-        this.rotation = Math.atan2(this.vy, this.vx);
+        this.rotation = options.rotation ?? Math.atan2(this.vy, this.vx);
         // Use ?? so an explicit gravityMultiplier of 0 is respected (shotgun pellets, rope)
         this.gravityMultiplier = options.gravityMultiplier ?? 1;
         this.affectedByWind = options.affectedByWind !== false;
@@ -23,8 +32,8 @@ export class Projectile {
         this.bounceCount = 0;
         this.maxBounces = 3;
 
-        // Timer behavior
-        this.timer = options.timer;
+        // Timer behavior (null = no fuse; undefined would pass `!== null` checks)
+        this.timer = options.timer ?? null;
         this.timerStartsOnThrow = options.timerStartsOnThrow || false;
         this.timerStarted = this.timerStartsOnThrow; // Start immediately if flagged
         this.timeOnGround = 0;
@@ -37,10 +46,11 @@ export class Projectile {
         this.isTriggered = false;
         this.triggerTimer = 0;
         // ?? not ||: a scheme-configured "Instant" fuse of 0 must survive
-        this.triggerDelay = options.weapon?.triggerDelay ?? 3.0;
+        this.triggerDelay = options.triggerDelay ?? options.weapon?.triggerDelay ?? 3.0;
 
         // Dud state (for mines)
         this.isDud = options.isDud ?? false;
+        this.dudActivated = false;
 
         // Explodes on settle (for holy hand grenade)
         this.explodesOnSettle = options.weapon?.explodesOnSettle || false;
@@ -48,6 +58,43 @@ export class Projectile {
         this.settleTime = 0; // Time spent below threshold
         this.settleRequiredTime = 0.3; // Must be slow for 0.3 seconds
         this.hasTouchedTerrain = false; // Settle check only counts after first bounce
+
+        // Lifecycle
+        this.stationary = false;
+        this.destroyed = false;
+        this.shooter = null;
+
+        // Gun pellets
+        this.isPellet = false;
+        this.maxRange = 0;
+        this.startX = this.x;
+        this.startY = this.y;
+
+        // Walkers (sheep) and homing
+        this.isWalker = options.weapon?.isWalker || false;
+        this.walkDir = 0;
+        this.walkSpeed = 0;
+        this.homingTarget = null;
+        this.homingDelay = 0;
+        this.homingFuel = 0;
+
+        // Effects / stats
+        this.effectSeed = options.effectSeed ?? 0;
+        this._effectRand = null;
+        this.trailAccum = 0;
+        this.statOrigin = null;
+        this._pooled = false;
+        return this;
+    }
+
+    /** Drop references a pooled projectile shouldn't keep alive. */
+    release() {
+        this.destroyed = true;
+        this.shooter = null;
+        this.homingTarget = null;
+        this.statOrigin = null;
+        this._effectRand = null;
+        this._pooled = true;
     }
 
     /**
@@ -129,8 +176,9 @@ export class Projectile {
         if (!this.bounces) return false;
         if (this.bounceCount >= this.maxBounces) return false;
 
-        // Reflect velocity
+        // Reflect velocity (only when moving INTO the surface)
         const dot = this.vx * normalX + this.vy * normalY;
+        if (dot >= 0) return true;
         this.vx = (this.vx - 2 * dot * normalX) * this.bounciness;
         this.vy = (this.vy - 2 * dot * normalY) * this.bounciness;
 

@@ -38,6 +38,35 @@ const SPECTATOR_SLOT_BASE = 100;
 // traffic is relayed by the LockstepSession, which validates it first.)
 const RELAY_TYPES = new Set(['chat']);
 
+// PeerJS is only needed online: it loads on the first host/join instead of
+// blocking every page load (offline / single player never fetch it)
+const PEERJS_URL = 'https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js';
+let peerJsPromise = null;
+function loadPeerJS() {
+    if (typeof window !== 'undefined' && window.Peer) return Promise.resolve(window.Peer);
+    if (!peerJsPromise) {
+        peerJsPromise = new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = PEERJS_URL;
+            script.async = true;
+            script.onload = () => window.Peer ? resolve(window.Peer) : reject(new Error('PeerJS failed to initialise'));
+            script.onerror = () => {
+                peerJsPromise = null; // allow a retry (e.g. came back online)
+                script.remove();
+                reject(new Error('Could not load the networking library — are you online?'));
+            };
+            document.head.appendChild(script);
+        });
+    }
+    return peerJsPromise;
+}
+
+// Lobby/match control that only ever comes FROM the host
+const HOST_ONLY_TYPES = new Set([
+    'welcome', 'lobbyUpdate', 'returnToLobby', 'roomFull', 'gameStart',
+    'mapSelected', 'playerDropped', 'playerReturned', 'teamForfeit'
+]);
+
 // Heartbeat: ping every connection this often; a connection that has been
 // completely silent for PEER_TIMEOUT_MS is treated as dead.
 const PING_INTERVAL_MS = 2000;
@@ -110,6 +139,15 @@ export class NetworkManager extends EventEmitter {
      * Host a new game - creates a PeerJS peer and accepts up to 3 guests
      */
     async hostGame() {
+        // A previous attempt's peer/heartbeat/timers must not linger
+        if (this.peer) this.disconnect();
+        let Peer;
+        try {
+            Peer = await loadPeerJS();
+        } catch (e) {
+            this.emit('error', { message: e.message });
+            throw e;
+        }
         this.isHost = true;
         this.roomCode = this.generateRoomCode();
         this.connectionState = 'connecting';
@@ -154,6 +192,7 @@ export class NetworkManager extends EventEmitter {
                     if (err.type === 'unavailable-id') {
                         this.connectionState = 'disconnected';
                         this.emit('error', { message: 'Room code in use, try again' });
+                        this.teardownPeer();
                         reject(err);
                     } else if (err.type === 'peer-unavailable') {
                         // A stale outgoing connection attempt — not fatal for a host
@@ -184,6 +223,15 @@ export class NetworkManager extends EventEmitter {
      * Join an existing game using a room code
      */
     async joinGame(roomCode, { spectator = false } = {}) {
+        // A previous attempt's peer/heartbeat/timers must not linger
+        if (this.peer) this.disconnect();
+        let Peer;
+        try {
+            Peer = await loadPeerJS();
+        } catch (e) {
+            this.emit('error', { message: e.message });
+            throw e;
+        }
         this.isHost = false;
         this.isSpectator = !!spectator;
         this.roomCode = roomCode.toUpperCase();
@@ -194,7 +242,7 @@ export class NetworkManager extends EventEmitter {
         return new Promise((resolve, reject) => {
             try {
                 // Create our own peer first
-                this.peer = new Peer({
+                const peer = this.peer = new Peer({
                     debug: 1
                 });
 
@@ -217,16 +265,20 @@ export class NetworkManager extends EventEmitter {
                     this.setupConnectionHandlers(this.connection);
                     this.startHeartbeat();
 
-                    // Set a timeout for connection
-                    const timeout = setTimeout(() => {
-                        if (!this.isConnected) {
-                            this.emit('error', { message: 'Connection timed out' });
-                            reject(new Error('Connection timed out'));
-                        }
+                    // Set a timeout for connection (cleared on open, cancel
+                    // and disconnect; ignored if this peer was replaced)
+                    clearTimeout(this.joinTimeout);
+                    this.joinTimeout = setTimeout(() => {
+                        this.joinTimeout = null;
+                        if (this.peer !== peer || this.isConnected) return;
+                        this.emit('error', { message: 'Connection timed out' });
+                        this.teardownPeer();
+                        reject(new Error('Connection timed out'));
                     }, 15000);
 
                     this.connection.on('open', () => {
-                        clearTimeout(timeout);
+                        clearTimeout(this.joinTimeout);
+                        this.joinTimeout = null;
                     });
                 });
 
@@ -254,6 +306,8 @@ export class NetworkManager extends EventEmitter {
                     } else {
                         this.emit('error', { message: err.message || 'Connection failed' });
                     }
+                    // A failed join leaves nothing running behind it
+                    this.teardownPeer();
                     reject(err);
                 });
 
@@ -326,15 +380,20 @@ export class NetworkManager extends EventEmitter {
                     type: 'welcome',
                     slot: entry.slot,
                     roster: this.publicRoster(),
+                    // A spectator coming back stays a spectator
+                    spectator: !!entry.spectator,
                     midGame: this.gameInProgress
                 });
                 this.broadcastLobby();
                 if (this.gameInProgress) {
-                    const evt = { slot: entry.slot, name: entry.name };
-                    this.broadcastExcept(conn.peer, { type: 'playerReturned', ...evt });
-                    this.emit('playerReturned', evt);
+                    // Nobody waits for a spectator, so there's no "returned"
+                    if (!entry.spectator) {
+                        const evt = { slot: entry.slot, name: entry.name };
+                        this.broadcastExcept(conn.peer, { type: 'playerReturned', ...evt });
+                        this.emit('playerReturned', evt);
+                    }
                     // They rebuild the match from the log (see sendResume)
-                    this.emit('needResume', { peerId: conn.peer, spectate: false });
+                    this.emit('needResume', { peerId: conn.peer, spectate: !!entry.spectator });
                 }
                 return;
             }
@@ -467,6 +526,7 @@ export class NetworkManager extends EventEmitter {
         const entry = this.roster.find(r => r.peerId === conn.peer);
         this.connections.delete(conn.peer);
         this.rttByPeer.delete(conn.peer);
+        this.rtt = this.rttByPeer.size ? Math.max(...this.rttByPeer.values()) : null;
 
         if (!entry || !entry.connected || entry.peerId !== conn.peer) {
             // Never handshook, or already superseded by a reconnect
@@ -612,6 +672,14 @@ export class NetworkManager extends EventEmitter {
         const ping = { type: 'ping', t: now };
 
         if (this.isHost) {
+            // Channels that opened but never handshook: close the silent ones
+            for (const [conn, seen] of [...this.lastSeen]) {
+                if (this.connections.get(conn.peer) === conn) continue;
+                if (now - seen > PEER_TIMEOUT_MS) {
+                    this.lastSeen.delete(conn);
+                    try { conn.close(); } catch (e) { /* already gone */ }
+                }
+            }
             for (const conn of [...this.connections.values()]) {
                 if (!conn.open) continue;
                 if (now - (this.lastSeen.get(conn) ?? now) > PEER_TIMEOUT_MS) {
@@ -656,8 +724,10 @@ export class NetworkManager extends EventEmitter {
     handleMessage(data, sourceConn) {
         if (!data || typeof data !== 'object') return;
 
-        // Hot path: match traffic goes straight to the lockstep session
+        // Hot path: match traffic goes straight to the lockstep session —
+        // on the host only from a handshaken guest's current channel
         if (data.type === 'ls') {
+            if (this.isHost && sourceConn && this.connections.get(sourceConn.peer) !== sourceConn) return;
             this.emit('lockstep', { msg: data, fromPeer: sourceConn?.peer || null });
             return;
         }
@@ -679,6 +749,16 @@ export class NetworkManager extends EventEmitter {
         }
 
         log.debug('📨 Received:', data.type);
+
+        // Host: only a guest that has handshaken (and is the current channel
+        // for its seat) may do anything but introduce itself
+        if (this.isHost && sourceConn && data.type !== 'handshake' &&
+            this.connections.get(sourceConn.peer) !== sourceConn) {
+            return;
+        }
+
+        // Messages only the host may send: a host never acts on them
+        if (this.isHost && HOST_ONLY_TYPES.has(data.type)) return;
 
         // Host: forward chat to the other guests
         if (this.isHost && sourceConn && RELAY_TYPES.has(data.type)) {
@@ -811,7 +891,27 @@ export class NetworkManager extends EventEmitter {
      *
      * We log the offending key path so the upstream physics bug stays findable.
      */
-    sanitizeOutbound(value, path = '') {
+    sanitizeOutbound(value) {
+        // Fast path (every send, ~30/s): a plain scan with no allocations;
+        // paths are only built when something actually needs fixing
+        return this.hasNonFinite(value) ? this.sanitizeWithPaths(value, '') : value;
+    }
+
+    hasNonFinite(value) {
+        if (typeof value === 'number') return !Number.isFinite(value);
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) if (this.hasNonFinite(value[i])) return true;
+            return false;
+        }
+        if (value && typeof value === 'object') {
+            for (const key in value) {
+                if (Object.prototype.hasOwnProperty.call(value, key) && this.hasNonFinite(value[key])) return true;
+            }
+        }
+        return false;
+    }
+
+    sanitizeWithPaths(value, path = '') {
         if (typeof value === 'number') {
             if (!Number.isFinite(value)) {
                 console.warn(`🧹 Sanitized non-finite network value at "${path || '<root>'}":`, value);
@@ -822,14 +922,14 @@ export class NetworkManager extends EventEmitter {
 
         if (Array.isArray(value)) {
             for (let i = 0; i < value.length; i++) {
-                value[i] = this.sanitizeOutbound(value[i], `${path}[${i}]`);
+                value[i] = this.sanitizeWithPaths(value[i], `${path}[${i}]`);
             }
             return value;
         }
 
         if (value && typeof value === 'object') {
             for (const key of Object.keys(value)) {
-                value[key] = this.sanitizeOutbound(value[key], path ? `${path}.${key}` : key);
+                value[key] = this.sanitizeWithPaths(value[key], path ? `${path}.${key}` : key);
             }
             return value;
         }
@@ -844,14 +944,13 @@ export class NetworkManager extends EventEmitter {
     }
 
     sendToConn(conn, data) {
+        if (!conn || !conn.open) return false;
         data = this.sanitizeOutbound(data);
-        if (conn && conn.open) {
-            try {
-                conn.send(data);
-                return true;
-            } catch (err) {
-                console.error('❌ Failed to send message:', data && data.type, err);
-            }
+        try {
+            conn.send(data);
+            return true;
+        } catch (err) {
+            console.error('❌ Failed to send message:', data && data.type, err);
         }
         return false;
     }
@@ -968,8 +1067,16 @@ export class NetworkManager extends EventEmitter {
             };
 
             if (this.peer.disconnected) {
-                // Signalling server link is down too: restore it first
-                this.peer.once('open', connectToHost);
+                // Signalling server link is down too: restore it first. One
+                // pending 'open' handler at a time (a timed-out attempt's
+                // handler is replaced, not stacked)
+                if (this.pendingOpen) this.peer.off('open', this.pendingOpen);
+                const peer = this.peer;
+                this.pendingOpen = () => {
+                    this.pendingOpen = null;
+                    if (this.peer === peer) connectToHost();
+                };
+                this.peer.once('open', this.pendingOpen);
                 try { this.peer.reconnect(); } catch (e) { /* retried below */ }
                 setTimeout(() => {
                     if (!this.isConnected && attempt === this.reconnectAttempts && this.connection && !this.connection.open) {
@@ -1142,10 +1249,28 @@ export class NetworkManager extends EventEmitter {
     /**
      * Disconnect and cleanup
      */
+    /** Close our peer and stop everything tied to it (failed host/join). */
+    teardownPeer() {
+        this.stopHeartbeat();
+        clearTimeout(this.joinTimeout);
+        this.joinTimeout = null;
+        if (this.pendingOpen && this.peer) this.peer.off('open', this.pendingOpen);
+        this.pendingOpen = null;
+        if (this.peer) {
+            try { this.peer.destroy(); } catch (e) { /* already gone */ }
+            this.peer = null;
+        }
+        this.connection = null;
+    }
+
     disconnect() {
         this.stopHeartbeat();
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
+        clearTimeout(this.joinTimeout);
+        this.joinTimeout = null;
+        if (this.pendingOpen && this.peer) this.peer.off('open', this.pendingOpen);
+        this.pendingOpen = null;
         this.lastSeen.clear();
         this.rttByPeer.clear();
         this.rtt = null;
@@ -1186,6 +1311,11 @@ export class NetworkManager extends EventEmitter {
     /**
      * Which player slot drives a given team index in the running match
      */
+    /** Host: the roster slot a peer id sits in (or undefined). */
+    slotOfPeer(peerId) {
+        return this.roster.find(r => r.peerId === peerId)?.slot;
+    }
+
     getTeamOwnerSlot(teamIndex) {
         if (this.gamePlayers && this.gamePlayers[teamIndex]) {
             return this.gamePlayers[teamIndex].slot;

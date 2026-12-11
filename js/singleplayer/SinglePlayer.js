@@ -339,7 +339,7 @@ export const MISSIONS = [
         enemies: [{ name: 'Wombat Warriors', color: 'blue', difficulty: 4, koalaCount: 4, health: 100 }],
         scheme: ['Mission: Mine Over Matter', {
             turnTime: 35, windStrength: 1.25, suddenDeathTime: 420,
-            mineCount: 26, mineDudChance: 0.2, oilDrumCount: 4, crateDropChance: 0.25
+            mineCount: 24, mineDudChance: 0.2, oilDrumCount: 4, crateDropChance: 0.25 // 24 = scheme max (was 26, silently clamped)
         }, {
             '*': { ammo: 0 }, bazooka: { ammo: -1 }, grenade: { ammo: -1 }, mine: { ammo: 4 },
             minestrike: { ammo: 2 }, dynamite: { ammo: 2 }, teleport: { ammo: 2 }, prod: { ammo: -1 }

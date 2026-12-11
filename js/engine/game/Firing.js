@@ -14,6 +14,46 @@ import { getWeaponBehavior } from '../../weapons/WeaponBehaviors.js';
 
 export const Firing = {
     /**
+     * Where a shot leaves the koala: up to `maxOffset` px along the aim from
+     * the koala's chest, but pulled back so it never starts inside a wall or
+     * past a koala standing point-blank (the projectile's first collision
+     * sweep then hits that koala / wall instead of skipping it).
+     */
+    muzzlePoint(koala, angle, maxOffset = 30) {
+        const ox = koala.x, oy = koala.y - 10;
+        const cx = Math.cos(angle), cy = Math.sin(angle);
+        let dist = 0;
+        for (let d = 2; d <= maxOffset; d += 2) {
+            const px = ox + cx * d, py = oy + cy * d;
+            if (this.terrain.checkCollision(px, py)) break;
+            let blocked = false;
+            for (const team of this.teams) {
+                for (const k of team.koalas) {
+                    if (k === koala || !k.isAlive) continue;
+                    const dx = px - k.x, dy = py - k.y;
+                    if (dx * dx + dy * dy < 22 * 22) { blocked = true; break; }
+                }
+                if (blocked) break;
+            }
+            if (blocked) break;
+            dist = d;
+        }
+        // Never closer than the koala's own body edge
+        dist = Math.max(dist, Math.min(maxOffset, 12));
+        return { x: ox + cx * dist, y: oy + cy * dist };
+    },
+
+    /**
+     * Free continuation shots (2nd shotgun barrel, rope re-fire in the same
+     * turn) are allowed even when the last unit of ammo was just spent.
+     */
+    isFreeContinuation(weapon) {
+        if (weapon.type === 'shotgun' && this.shotgunShotsRemaining > 0) return true;
+        if (weapon.type === 'rope' && this.ropeAmmoTurn === this.turnManager.turnCounter) return true;
+        return false;
+    },
+
+    /**
      * Fire the current weapon along `angle` with `power` (0-1)
      */
     fireWeapon(angle, power) {
@@ -26,7 +66,7 @@ export const Firing = {
         }
 
         // Check ammo
-        if (weapon.ammo <= 0) {
+        if (weapon.ammo <= 0 && !this.isFreeContinuation(weapon)) {
             log.debug('Out of ammo for', weapon.name);
             this.audioManager.playClick(); // Play click sound to indicate empty
             return;
@@ -48,15 +88,19 @@ export const Firing = {
 
         log.debug('Firing weapon:', weapon.name, 'angle:', angle, 'power:', power);
 
-        this.audioManager.playFire(weapon.id);
-
-        // Instant replay starts recording the moment a shot is taken
-        this.instantReplay?.onShotFired();
+        // Any other weapon ends a pending shotgun pair (its second barrel
+        // can't be banked across a weapon switch)
+        if (weapon.type !== 'shotgun') this.shotgunShotsRemaining = 0;
 
         const behavior = getWeaponBehavior(weapon.type);
         const fire = behavior.fire || getWeaponBehavior('bazooka').fire;
         const result = fire(this, koala, weapon, angle, power);
         if (result === false) return;
+
+        // Only a shot that actually went off makes noise / arms the replay
+        this.audioManager.playFire(weapon.id);
+        // Instant replay starts recording the moment a shot is taken
+        if (!weapon.keepsTurn) this.instantReplay?.onShotFired();
 
         if (!behavior.selfAmmo && weapon.ammo !== Infinity) {
             weapon.ammo--;
@@ -97,13 +141,17 @@ export const Firing = {
 
         log.debug('Firing targetted weapon:', weapon.name, 'at', targetX, targetY);
 
-        if (!weapon.keepsTurn) this.instantReplay?.onShotFired();
-
         // Some (teleport, girder) can fail validation, in which case no ammo
         // is spent and no sound plays
         if (behavior.target(this, koala, weapon, targetX, targetY) === false) {
             this.audioManager.playClick();
             return false;
+        }
+
+        // A turn-ending strike also ends a pending shotgun pair
+        if (!weapon.keepsTurn) {
+            this.shotgunShotsRemaining = 0;
+            this.instantReplay?.onShotFired();
         }
 
         this.audioManager.playFire(weapon.id);

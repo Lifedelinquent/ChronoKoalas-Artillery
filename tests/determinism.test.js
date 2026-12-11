@@ -44,8 +44,16 @@ function firstMismatch(a, b) {
 
 async function sameSeedSameMatch() {
     const opts = { seed: 424242, teamsConfig: cpuTeams(), scheme: busyScheme(), recordReplay: false };
-    const runA = runGame(await createHeadlessGame(opts), { maxFrames: FRAMES });
-    const runB = runGame(await createHeadlessGame(opts), { maxFrames: FRAMES });
+    const gameA = await createHeadlessGame(opts);
+    const gameB = await createHeadlessGame(opts);
+    let runA, runB;
+    try {
+        runA = runGame(gameA, { maxFrames: FRAMES });
+        runB = runGame(gameB, { maxFrames: FRAMES });
+    } finally {
+        gameA.destroy(); // each holds ~2 map-sized buffers: don't leak them
+        gameB.destroy();
+    }
     const at = firstMismatch(runA.checkpoints, runB.checkpoints);
     return {
         pass: at === -1 && runA.turns > 3,
@@ -57,8 +65,16 @@ async function sameSeedSameMatch() {
 
 async function differentSeedDifferentMatch() {
     const base = { teamsConfig: cpuTeams(), scheme: busyScheme(), recordReplay: false };
-    const runA = runGame(await createHeadlessGame({ ...base, seed: 1111 }), { maxFrames: 60 * 30 });
-    const runB = runGame(await createHeadlessGame({ ...base, seed: 2222 }), { maxFrames: 60 * 30 });
+    const gameA = await createHeadlessGame({ ...base, seed: 1111 });
+    const gameB = await createHeadlessGame({ ...base, seed: 2222 });
+    let runA, runB;
+    try {
+        runA = runGame(gameA, { maxFrames: 60 * 30 });
+        runB = runGame(gameB, { maxFrames: 60 * 30 });
+    } finally {
+        gameA.destroy();
+        gameB.destroy();
+    }
     const differ = runA.checkpoints.at(-1) !== runB.checkpoints.at(-1);
     return { pass: differ, detail: differ ? 'seeds 1111 and 2222 produce different matches' : 'two seeds produced the same match!' };
 }
@@ -125,11 +141,21 @@ async function replayRoundTrip() {
     const opts = { seed: 777, teamsConfig, scheme: busyScheme() };
 
     const live = await createHeadlessGame(opts);
-    const liveRun = runGame(live, { maxFrames: FRAMES, onFrame: makeScriptedHuman(99) });
-    const replay = live.replayRecorder.build();
+    let liveRun, replay;
+    try {
+        liveRun = runGame(live, { maxFrames: FRAMES, onFrame: makeScriptedHuman(99) });
+        replay = live.replayRecorder.build();
+    } finally {
+        live.destroy();
+    }
 
     const watched = await createHeadlessGame({ ...opts, seed: replay.seed, replay });
-    const replayRun = runGame(watched, { maxFrames: liveRun.frames });
+    let replayRun;
+    try {
+        replayRun = runGame(watched, { maxFrames: liveRun.frames });
+    } finally {
+        watched.destroy();
+    }
 
     const at = firstMismatch(liveRun.checkpoints, replayRun.checkpoints);
     const commands = replay.events.length;

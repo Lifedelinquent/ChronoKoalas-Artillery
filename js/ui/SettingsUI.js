@@ -10,6 +10,7 @@
 import {
     ACTIONS, getSettings, saveSettings, resetBindings, keyLabel, bindingLabel
 } from '../utils/Settings.js';
+import { escapeHtml } from '../utils/Sanitize.js';
 
 const TOGGLES = [
     { id: 'autoCamera', label: 'Auto camera', desc: 'Zoom out to keep long shots and multi-blasts in view' },
@@ -33,6 +34,7 @@ export class SettingsUI {
         document.getElementById('btn-settings-close')?.addEventListener('click', () => this.close());
         document.getElementById('btn-settings-reset')?.addEventListener('click', () => {
             if (confirm('Reset all key bindings to the defaults?')) {
+                this.stopCapture(); // a pending "press a key" must not outlive the reset
                 resetBindings();
                 this.render();
             }
@@ -193,8 +195,10 @@ export class SettingsUI {
         }
         const keys = bindings[action] || [];
         if (code) {
+            // Already in the other slot: clear it there (rebinding a slot to
+            // its own key changes nothing and must not drop the other slot)
             const existing = keys.indexOf(code);
-            if (existing !== -1) keys.splice(existing, 1);
+            if (existing !== -1 && existing !== slot) keys[existing] = null;
             keys[slot] = code;
         } else {
             keys.splice(slot, 1);
@@ -238,7 +242,7 @@ export class ControlsOverlay {
             ['This help', bindingLabel('help')]
         ];
         const list = rows.map(([k, v]) =>
-            `<div class="controls-row"><span>${k}</span><span>${v}</span></div>`).join('');
+            `<div class="controls-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`).join('');
         this.root.innerHTML = `<div class="controls-card">
             <h2>🎮 Controls</h2>${list}
             <p class="controls-foot">Change keys in Settings · click anywhere to close</p></div>`;

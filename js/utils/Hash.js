@@ -9,8 +9,9 @@
 export const FNV_OFFSET = 0x811C9DC5;
 const FNV_PRIME = 0x01000193;
 
-const f64 = new Float64Array(1);
-const u32 = new Uint32Array(f64.buffer);
+// DataView with explicit little-endian reads, so the hash doesn't depend on
+// the platform's byte order.
+const numView = new DataView(new ArrayBuffer(8));
 
 /** Fold a 32-bit integer into a hash. */
 export function hashInt(h, n) {
@@ -25,8 +26,11 @@ export function hashInt(h, n) {
 
 /** Fold a number (all 64 bits of its double) into a hash. */
 export function hashNumber(h, n) {
-    f64[0] = n;
-    return hashInt(hashInt(h, u32[0]), u32[1]);
+    // Normalize -0 to 0 and every NaN payload to the canonical NaN
+    if (n === 0) n = 0;
+    else if (n !== n) n = NaN;
+    numView.setFloat64(0, n, true);
+    return hashInt(hashInt(h, numView.getUint32(0, true)), numView.getUint32(4, true));
 }
 
 /** Fold a string into a hash. */
@@ -38,24 +42,30 @@ export function hashString(h, s) {
     return hashInt(h, s.length);
 }
 
+// Type tags keep structurally different values apart ('' vs [] vs {}).
+const TAG_NUMBER = 0x10, TAG_STRING = 0x11, TAG_TRUE = 0x12, TAG_FALSE = 0x13,
+    TAG_NULL = 0x14, TAG_ARRAY = 0x15, TAG_OBJECT = 0x16;
+
 /**
  * Fold any JSON-like value (numbers, strings, booleans, null, arrays, plain
- * objects) into a hash. Objects are walked in their own key order, so build
- * the value the same way on every client.
+ * objects) into a hash. Every value is tagged with its type, and object keys
+ * are visited in sorted order, so insertion order doesn't matter.
  */
 export function hashValue(h, v) {
-    if (typeof v === 'number') return hashNumber(h, v);
-    if (typeof v === 'string') return hashString(h, v);
-    if (typeof v === 'boolean') return hashInt(h, v ? 1 : 2);
-    if (v === null || v === undefined) return hashInt(h, 3);
+    if (typeof v === 'number') return hashNumber(hashInt(h, TAG_NUMBER), v);
+    if (typeof v === 'string') return hashString(hashInt(h, TAG_STRING), v);
+    if (typeof v === 'boolean') return hashInt(h, v ? TAG_TRUE : TAG_FALSE);
+    if (v === null || v === undefined) return hashInt(h, TAG_NULL);
     if (Array.isArray(v)) {
-        h = hashInt(h, v.length);
+        h = hashInt(hashInt(h, TAG_ARRAY), v.length);
         for (let i = 0; i < v.length; i++) h = hashValue(h, v[i]);
         return h;
     }
-    for (const key in v) {
+    const keys = Object.keys(v).sort();
+    h = hashInt(hashInt(h, TAG_OBJECT), keys.length);
+    for (const key of keys) {
         h = hashString(h, key);
         h = hashValue(h, v[key]);
     }
-    return hashInt(h, 4);
+    return h;
 }

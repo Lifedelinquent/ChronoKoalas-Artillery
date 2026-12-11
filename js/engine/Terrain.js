@@ -23,19 +23,16 @@ export class Terrain {
         // If not set, falls back to this.random()
         this._seededRandom = null;
 
-        // Visual canvas for terrain
-        // willReadFrequently because getVisualGroundY uses getImageData
+        // Visual canvas for terrain. KEEP willReadFrequently: the initial
+        // collision mask is read back from this canvas after generation, and
+        // only the CPU rasteriser gives the same anti-aliased edges on every
+        // machine (GPU backing can differ per GPU/driver, and a different
+        // mask on two clients is a desync before the first shot). The
+        // renderer only blits the visible part of it each frame.
         this.canvas = document.createElement('canvas');
         this.canvas.width = width;
         this.canvas.height = height;
         this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
-
-        // Collision mask canvas (for precise collision)
-        // willReadFrequently tells the browser we'll call getImageData often
-        this.maskCanvas = document.createElement('canvas');
-        this.maskCanvas.width = width;
-        this.maskCanvas.height = height;
-        this.maskCtx = this.maskCanvas.getContext('2d', { willReadFrequently: true });
 
         // Terrain colors (legacy defaults; generated maps use this.theme)
         this.grassColor = '#4a7c23';
@@ -558,6 +555,7 @@ export class Terrain {
      * else.
      */
     addSurfaceDecor() {
+        if (!this._maskValid) this.snapshotGenAlpha();
         const count = 20 + Math.floor(this.random() * 14);
         for (let i = 0; i < count; i++) {
             const x = 60 + this.random() * (this.width - 120);
@@ -566,6 +564,7 @@ export class Terrain {
             const y = surfaces[Math.floor(this.random() * surfaces.length)];
             if (y < 60 || y > this.height - 100) continue;
             this.drawAccent(x, y);
+            if (!this._maskValid) this.snapshotGenAlpha(x - 30, y - 40, 60, 50);
         }
     }
 
@@ -644,6 +643,12 @@ export class Terrain {
             data = this.imageData.data;
             stride = this.width * 4;
             offset = x * 4 + 3;
+        } else if (this._genAlpha) {
+            // Generation: an alpha snapshot kept current as objects are
+            // painted (instead of a GPU readback per column scanned)
+            data = this._genAlpha;
+            stride = this.width;
+            offset = Math.floor(x);
         } else {
             data = this.ctx.getImageData(x, 0, 1, this.height).data;
             stride = 4;
@@ -699,8 +704,25 @@ export class Terrain {
      * like the ground itself. Explosive barrels are no longer painted here —
      * oil drums are live entities managed by Game.
      */
+    /** Snapshot (or refresh a region of) the canvas alpha for generation-time scans. */
+    snapshotGenAlpha(rx = 0, ry = 0, rw = this.width, rh = this.height) {
+        const W = this.width;
+        if (!this._genAlpha) this._genAlpha = new Uint8Array(W * this.height);
+        const x0 = Math.max(0, Math.floor(rx)), y0 = Math.max(0, Math.floor(ry));
+        const x1 = Math.min(W, Math.ceil(rx + rw)), y1 = Math.min(this.height, Math.ceil(ry + rh));
+        if (x1 <= x0 || y1 <= y0) return;
+        const w = x1 - x0;
+        const d = this.ctx.getImageData(x0, y0, w, y1 - y0).data;
+        const a = this._genAlpha;
+        for (let y = y0, p = 3; y < y1; y++) {
+            let i = y * W + x0;
+            for (let x = 0; x < w; x++, p += 4) a[i++] = d[p];
+        }
+    }
+
     addMapObjects() {
         const placedObjects = []; // Track positions {x, y}
+        this.snapshotGenAlpha();
 
         // Try to place an object anywhere on the map
         const tryPlaceObject = (draw, minSpacing) => {
@@ -727,6 +749,8 @@ export class Terrain {
                 if (tooClose) continue;
 
                 draw(x, y);
+                // Later placements can stand on this object: refresh its area
+                this.snapshotGenAlpha(x - 140, y - 300, 280, 340);
                 placedObjects.push({ x, y });
                 return true;
             }
@@ -1051,15 +1075,17 @@ export class Terrain {
         const width = this.width;
         const minY = 5; // Never start above Y=5
 
-        // Scan upward from just above ground until we find air
+        // Climb the open air above the ground, up to a reasonable drop
+        // height (~100 px) or until a ceiling. (The old loop stopped at the
+        // very first air pixel — right on the ground — every time.)
         let skyY = Math.max(minY, groundY - 100); // Default to a reasonable drop height
-
-        for (let y = groundY - 1; y > minY; y--) {
-            const idx = (y * width + Math.floor(x)) * 4;
-            if (data[idx + 3] <= 128) {
-                // Found air! This is the sky position
+        const top = Math.max(minY, groundY - 100);
+        const col = Math.floor(x);
+        if (data[((groundY - 1) * width + col) * 4 + 3] <= 128) {
+            skyY = groundY - 1;
+            for (let y = groundY - 2; y >= top; y--) {
+                if (data[(y * width + col) * 4 + 3] > 128) break; // ceiling
                 skyY = y;
-                break;
             }
         }
 
@@ -1160,8 +1186,11 @@ export class Terrain {
      * @param {Object} region - Optional {x, y, width, height} to update only a specific area
      */
     updateCollisionMask(region = null) {
-        if (region) {
-            // OPTIMIZED: Only update the specified region
+        this._spawnScanKey = null;
+        this._genAlpha = null; // generation snapshot is superseded by the mask
+        if (region && this.imageData) {
+            // Only update the specified region (read straight from the
+            // visual canvas — no separate mask canvas)
             const x = Math.max(0, Math.floor(region.x));
             const y = Math.max(0, Math.floor(region.y));
             const w = Math.min(this.width - x, Math.ceil(region.width));
@@ -1169,20 +1198,7 @@ export class Terrain {
 
             if (w <= 0 || h <= 0) return;
 
-            // Copy just this region from terrain canvas to mask
-            this.maskCtx.clearRect(x, y, w, h);
-            this.maskCtx.drawImage(this.canvas, x, y, w, h, x, y, w, h);
-
-            // Get just this region's image data
-            const regionData = this.maskCtx.getImageData(x, y, w, h);
-            const data = regionData.data;
-
-            // Binarize alpha
-            for (let i = 0; i < data.length; i += 4) {
-                data[i + 3] = data[i + 3] < 128 ? 0 : 255;
-            }
-
-            this.maskCtx.putImageData(regionData, x, y);
+            const data = this.ctx.getImageData(x, y, w, h).data;
 
             // Update the main imageData cache for this region
             // We need to copy the region data back into our full imageData
@@ -1191,22 +1207,18 @@ export class Terrain {
                 for (let rx = 0; rx < w; rx++) {
                     const srcIdx = (ry * w + rx) * 4;
                     const dstIdx = ((y + ry) * this.width + (x + rx)) * 4;
-                    fullData[dstIdx + 3] = data[srcIdx + 3];
+                    fullData[dstIdx + 3] = data[srcIdx + 3] < 128 ? 0 : 255;
                 }
             }
         } else {
-            // FULL UPDATE: Original behavior for initial load
-            this.maskCtx.clearRect(0, 0, this.width, this.height);
-            this.maskCtx.drawImage(this.canvas, 0, 0);
-
-            this.imageData = this.maskCtx.getImageData(0, 0, this.width, this.height);
+            // FULL UPDATE (load / generation): one readback of the visual
+            // canvas, binarised into the collision mask
+            this.imageData = this.ctx.getImageData(0, 0, this.width, this.height);
             const data = this.imageData.data;
 
-            for (let i = 0; i < data.length; i += 4) {
-                data[i + 3] = data[i + 3] < 128 ? 0 : 255;
+            for (let i = 3; i < data.length; i += 4) {
+                data[i] = data[i] < 128 ? 0 : 255;
             }
-
-            this.maskCtx.putImageData(this.imageData, 0, 0);
             this.rehashMask();
         }
     }
@@ -1232,6 +1244,7 @@ export class Terrain {
         this.opHash = FNV_OFFSET;
         this.opCount = 0;
         this._maskValid = true;
+        this._spawnScanKey = null; // new mask: spawn surfaces must be rescanned
     }
 
     /** Fold one terrain edit into the running edit hash. */
@@ -1519,7 +1532,7 @@ export class Terrain {
         const dx = x2 - x1;
         const dy = y2 - y1;
         const dist = Math.hypot(dx, dy);
-        const steps = Math.ceil(dist / 2);
+        const steps = Math.max(1, Math.ceil(dist / 2)); // same point: one check, no 0/0
 
         for (let i = 0; i <= steps; i++) {
             const t = i / steps;
@@ -1545,9 +1558,34 @@ export class Terrain {
      * This ensures the top half and multi-layered areas are all considered.
      */
     getAllSpawnPoints(options = {}) {
-        const points = [];
-        if (!this.imageData) return points;
+        if (!this.imageData) return [];
         options = options || {};
+
+        // The column scan is the expensive part and the koala spawner and the
+        // hazard scatter both run it at match start with different top/water
+        // limits. Scan once (unfiltered by height) per terrain state, then
+        // filter — the result is identical to a fresh filtered scan.
+        const key = `${this.baseHash}|${this.opHash}|${this.opCount}|${options.minX ?? ''}|${options.maxX ?? ''}`;
+        if (this._spawnScanKey !== key) {
+            this._spawnScan = this.scanSpawnSurfaces(options);
+            this._spawnScanKey = key;
+        }
+        const topLimit = Math.max(1, Math.floor(options.topY || 0));
+        const waterLevel = options.waterLevel !== undefined ? options.waterLevel : this.height - 60;
+        const points = [];
+        for (const p of this._spawnScan) {
+            const surfaceY = p.y + 20;
+            if (surfaceY < topLimit || surfaceY >= waterLevel) continue;
+            points.push({ x: p.x, y: p.y });
+        }
+        log.debug(`🗺️ Found ${points.length} potential spawn points across the map.`);
+        return points;
+    }
+
+    /** Every standable surface (all heights), see getAllSpawnPoints. */
+    scanSpawnSurfaces(options = {}) {
+        const points = [];
+        options = { ...options, topY: 1, waterLevel: Infinity };
 
         // Respect map bounds so we never seed spawns in the dead zone above an
         // imported map, nor in/below the water line.
@@ -1602,8 +1640,6 @@ export class Terrain {
                 points.push({ x, y: surfaceY - 20 });
             }
         }
-
-        log.debug(`🗺️ Found ${points.length} potential spawn points across the map.`);
         return points;
     }
 }

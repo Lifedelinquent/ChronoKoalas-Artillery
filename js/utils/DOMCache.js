@@ -9,6 +9,7 @@ export class DOMCache {
     constructor() {
         this.elements = {};
         this.lists = {};
+        this.weaponArray = [];
     }
 
     /**
@@ -50,7 +51,13 @@ export class DOMCache {
      * Get a cached element by key
      */
     get(key) {
-        return this.elements[key];
+        let el = this.elements[key];
+        // Re-resolve elements that were replaced (e.g. by an innerHTML rewrite)
+        if (el && !el.isConnected && el.id) {
+            const fresh = document.getElementById(el.id);
+            if (fresh) this.elements[key] = el = fresh;
+        }
+        return el;
     }
 
     /**
@@ -58,6 +65,20 @@ export class DOMCache {
      */
     getList(key) {
         return this.lists[key];
+    }
+
+    /**
+     * Set the power/meter bar fill (0-100). Drawn with a composited
+     * transform instead of animating `width` (no layout per frame), and only
+     * written when the value actually changes.
+     */
+    setPowerFill(percent) {
+        const fill = this.elements.powerFill;
+        if (!fill) return;
+        const p = Math.max(0, Math.min(100, percent || 0));
+        if (fill._shownPercent === p) return;
+        fill._shownPercent = p;
+        fill.style.transform = `scaleX(${p / 100})`;
     }
 
     /**

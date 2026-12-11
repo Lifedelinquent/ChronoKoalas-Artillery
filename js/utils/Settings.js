@@ -59,7 +59,10 @@ const DEFAULTS = {
 };
 
 let cache = null;
+let codeMap = null; // KeyboardEvent.code -> [action ids], rebuilt on change
 const listeners = new Set();
+const NO_ACTIONS = Object.freeze([]);
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function clone(v) {
     return JSON.parse(JSON.stringify(v));
@@ -69,24 +72,29 @@ export function getSettings() {
     if (cache) return cache;
     let stored = {};
     try {
-        stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {};
+        stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
     } catch (e) {
         stored = {};
     }
+    // Hand-edited / corrupted storage: only a plain object is usable
+    if (!isPlainObject(stored)) stored = {};
     const merged = { ...clone(DEFAULTS), ...stored };
     // Bindings merge per action so new actions added in an update still get
     // their defaults even when the player saved an older bindings object
-    merged.bindings = { ...clone(DEFAULT_BINDINGS), ...(stored.bindings || {}) };
+    merged.bindings = { ...clone(DEFAULT_BINDINGS), ...(isPlainObject(stored.bindings) ? stored.bindings : {}) };
     for (const id in merged.bindings) {
-        if (!Array.isArray(merged.bindings[id])) merged.bindings[id] = [];
+        const list = merged.bindings[id];
+        merged.bindings[id] = Array.isArray(list) ? list.filter(c => typeof c === 'string' && c) : [];
     }
     cache = merged;
+    codeMap = null;
     return cache;
 }
 
 export function saveSettings(patch) {
     const next = { ...getSettings(), ...patch };
     cache = next;
+    codeMap = null;
     try {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch (e) {
@@ -107,12 +115,19 @@ export function onSettingsChange(fn) {
 
 /** Reverse lookup: KeyboardEvent.code → [action ids]. */
 export function actionsForCode(code) {
-    const out = [];
-    const b = getSettings().bindings;
-    for (const id in b) {
-        if (b[id].includes(code)) out.push(id);
+    // Called on every keydown/keyup (incl. auto-repeat): a cached lookup
+    // table instead of scanning every binding and allocating each time
+    if (!codeMap) {
+        codeMap = new Map();
+        const b = getSettings().bindings;
+        for (const id in b) {
+            for (const c of b[id]) {
+                if (!codeMap.has(c)) codeMap.set(c, []);
+                codeMap.get(c).push(id);
+            }
+        }
     }
-    return out;
+    return codeMap.get(code) || NO_ACTIONS;
 }
 
 /** Human-friendly key name for display ("KeyA" → "A", "ArrowLeft" → "←"). */

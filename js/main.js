@@ -147,8 +147,8 @@ function processLogo() {
  * Clean checkerboard background from image
  */
 function cleanImage(img) {
-    // Prevent double processing
-    if (img.dataset.processed) return;
+    // Prevent double processing; a broken/unloaded image has no pixels
+    if (img.dataset.processed || !img.naturalWidth || !img.naturalHeight) return;
 
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth;
@@ -184,8 +184,13 @@ function cleanImage(img) {
     const visited = new Uint8Array(w * h);
     const queue = [];
 
+    // Mark on push, so each pixel enters the queue once (not up to 4x)
     const add = (x, y) => {
-        if (x >= 0 && x < w && y >= 0 && y < h) queue.push(y * w + x);
+        if (x < 0 || x >= w || y < 0 || y >= h) return;
+        const idx = y * w + x;
+        if (visited[idx]) return;
+        visited[idx] = 1;
+        queue.push(idx);
     };
 
     // Start from all 4 corners
@@ -193,8 +198,6 @@ function cleanImage(img) {
 
     while (queue.length > 0) {
         const idx = queue.pop();
-        if (visited[idx]) continue;
-        visited[idx] = 1;
 
         const i = idx * 4;
         const r = data[i];
@@ -312,6 +315,8 @@ function setupMenuHandlers() {
             networkManager.cancel();
             joinPanel.classList.add('hidden');
             menuButtons.classList.remove('hidden');
+            btnConnect.disabled = false;
+            btnCancelJoin.classList.add('hidden');
         });
     }
 
@@ -448,6 +453,7 @@ function setupMenuHandlers() {
             game.destroy();
             game = null;
         }
+        afterGameTeardown();
         menuManager.showMenu();
     });
 
@@ -458,6 +464,7 @@ function setupMenuHandlers() {
             game.destroy();
             game = null;
         }
+        afterGameTeardown();
         menuManager.showMenu();
     });
 
@@ -465,19 +472,24 @@ function setupMenuHandlers() {
     // The game pauses for everyone. If they don't come back in time, the host
     // forfeits their squad and play resumes without them.
     const FORFEIT_TIMEOUT_MS = 45000;
-    const forfeitTimers = new Map(); // slot -> timeout id (host only)
 
-    /** Everyone: a drop has been resolved one way or the other — play on. */
-    function resumeAfterDrop() {
+    /**
+     * Everyone: a drop has been resolved one way or the other. Play resumes
+     * only once EVERY dropped player is back or forfeited.
+     */
+    function resumeAfterDrop(slot) {
+        if (slot !== undefined) droppedSlots.delete(slot);
         if (!game || game.isGameOver) return;
+        if (droppedSlots.size > 0) return;
         hideConnectionBanner();
         game.isPaused = false;
         game.lastTime = performance.now();
     }
 
-    function hostForfeitDroppedPlayer(slot) {
+    function hostForfeitDroppedPlayer(slot, match) {
         forfeitTimers.delete(slot);
-        if (!game || game.isGameOver || !game.net || !networkManager.isHost) return;
+        // A timer from an earlier match must not forfeit anyone in this one
+        if (!game || game !== match || game.isGameOver || !game.net || !networkManager.isHost) return;
 
         const teamIndex = networkManager.gamePlayers
             ? networkManager.gamePlayers.findIndex(p => p.slot === slot)
@@ -490,7 +502,7 @@ function setupMenuHandlers() {
         // follow are just the simulation doing its thing)
         game.net.inject({ t: 'forfeit', team: teamIndex, gone: true });
         networkManager.send({ type: 'teamForfeit', teamIndex, slot });
-        resumeAfterDrop();
+        resumeAfterDrop(slot);
     }
 
     networkManager.on('playerDropped', (data) => {
@@ -498,11 +510,13 @@ function setupMenuHandlers() {
 
         if (game && !game.isGameOver) {
             game.isPaused = true;
+            droppedSlots.add(data.slot);
             showConnectionBanner(`⚠️ ${data.name || 'A player'} disconnected — waiting for them to return…`);
             if (networkManager.isHost) {
                 game.net?.setAbsent(data.slot, true);
                 clearTimeout(forfeitTimers.get(data.slot));
-                forfeitTimers.set(data.slot, setTimeout(() => hostForfeitDroppedPlayer(data.slot), FORFEIT_TIMEOUT_MS));
+                const match = game;
+                forfeitTimers.set(data.slot, setTimeout(() => hostForfeitDroppedPlayer(data.slot, match), FORFEIT_TIMEOUT_MS));
             }
         }
         // In the lobby the host already removed them from the roster and
@@ -518,14 +532,14 @@ function setupMenuHandlers() {
                 forfeitTimers.delete(data.slot);
             }
         }
-        resumeAfterDrop();
+        resumeAfterDrop(data.slot);
     });
 
     // The host gave up waiting for a dropped player (their forfeit travels
     // in the match stream; this only lifts the pause)
     networkManager.on('remoteTeamForfeit', (data) => {
         log.debug('🏳️ Team forfeited:', data);
-        resumeAfterDrop();
+        resumeAfterDrop(data?.slot);
     });
 
     // ---- Match traffic: straight to the running game's lockstep session ----
@@ -574,7 +588,7 @@ function setupMenuHandlers() {
     btnReady.addEventListener('click', () => {
         const isReady = networkManager.toggleReady();
         btnReady.textContent = isReady ? 'Not Ready' : 'Ready!';
-        btnReady.classList.toggle('success', !isReady);
+        btnReady.classList.toggle('success', isReady); // same as renderLobby
     });
 
     // Leave lobby
@@ -627,6 +641,10 @@ function setupMenuHandlers() {
         } else if (game.isPractice) {
             // Local rematch - reset in place (records a fresh replay)
             game.reset();
+            // The tutorial coach was retired at game over: bring it back
+            if (spContext?.mode === 'tutorial' && !tutorialDirector) {
+                tutorialDirector = new TutorialDirector(game, { touch: wantsTouchControls() });
+            }
             menuManager.showScreen('game-screen');
         } else if (networkManager.isHost) {
             // Online rematch goes through the host so every client starts
@@ -916,7 +934,17 @@ function startGame(isPractice = false, networkState = null, customMap = null, sc
 }
 
 /** Tear down per-game UI (tutorial coach, replay bar, touch controls). */
+// Host: slot -> forfeit timeout for a dropped player. Everyone: slots that
+// are currently disconnected mid-match. Both belong to ONE match and are
+// cleared whenever a match is torn down.
+const forfeitTimers = new Map();
+const droppedSlots = new Set();
+
 function afterGameTeardown() {
+    for (const id of forfeitTimers.values()) clearTimeout(id);
+    forfeitTimers.clear();
+    droppedSlots.clear();
+    chatUI?.closeGameInput?.();
     stopNetIndicator();
     tutorialDirector?.destroy();
     tutorialDirector = null;
@@ -1438,11 +1466,10 @@ function testPlayMap() {
         editorScreen.classList.remove('active');
     }
 
-    // Stop editor render loop
-    if (mapEditor.animationId) {
-        cancelAnimationFrame(mapEditor.animationId);
-        mapEditor.animationId = null;
-    }
+    // Stop the editor's render loop AND its input listeners (its keyboard
+    // shortcuts would otherwise edit the map while we play); reopening the
+    // editor resumes it with the map intact
+    mapEditor.suspend();
 
     // Start a game with the custom map
     startGameWithCustomMap(mapData);
@@ -1486,7 +1513,8 @@ function saveMap() {
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        // Revoking right away can cancel the download (Firefox/Safari)
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
 
         log.debug('💾 Map saved:', mapName);
     });
@@ -1619,7 +1647,8 @@ function exportCurrentGameMap(mapName = 'Current Map') {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Revoking right away can cancel the download (Firefox/Safari)
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
 
     log.debug('✅ Map exported as', mapName + '.koalamap');
     return mapData;

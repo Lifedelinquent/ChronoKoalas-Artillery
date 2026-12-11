@@ -40,6 +40,9 @@ const FIRE_SAMPLE_MAP = {
 // localStorage key for persisted mixer settings
 const AUDIO_SETTINGS_KEY = 'koala_audio_settings';
 
+// Most one-shot samples allowed to sound at once
+const MAX_VOICES = 24;
+
 // User-facing mixer defaults (0–1 per channel)
 const DEFAULT_VOLUMES = {
     master: 0.5,
@@ -97,6 +100,8 @@ export class AudioManager {
         this.samples = {};
         this.samplesLoading = false;
         this._lastSampleTime = {};
+        this.activeVoices = 0;
+        this._noiseBuffer = null;
 
         // Looping map ambience — decoded into a crossfaded AudioBuffer and
         // looped sample-accurately via Web Audio (HTMLAudio loop has an
@@ -171,9 +176,13 @@ export class AudioManager {
     initMusic() {
         if (this.isInitializedTheme) return;
 
-        // Preload themes
+        // Create the theme players. Only the menu/battle tracks start
+        // buffering now; the rest load when first played (five 'auto'
+        // preloads at startup competed with the sample downloads).
         for (const [key, src] of Object.entries(this.themes)) {
-            const audio = new Audio(src);
+            const audio = new Audio();
+            audio.preload = (key === 'menu' || key === 'battle') ? 'auto' : 'none';
+            audio.src = src;
 
             // Victory and Defeat shouldn't loop
             if (key !== 'victory' && key !== 'defeat') {
@@ -195,16 +204,25 @@ export class AudioManager {
         if (this.samplesLoading) return;
         this.samplesLoading = true;
 
-        const load = (name, url) => {
+        const load = (name, url) =>
             fetch(url)
                 .then(r => r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`)))
                 .then(data => this.audioContext.decodeAudioData(data))
                 .then(buffer => { this.samples[name] = buffer; })
                 .catch(() => { /* missing asset → procedural fallback */ });
-        };
 
-        for (const name of SFX_SAMPLES) load(name, `assets/audio/sfx/${name}.mp3`);
-        for (const name of VOICE_SAMPLES) load(`voice_${name}`, `assets/audio/voice/voice_${name}.mp3`);
+        // A few at a time (not ~40 parallel fetch + decode jobs at startup)
+        const queue = [
+            ...SFX_SAMPLES.map(name => [name, `assets/audio/sfx/${name}.mp3`]),
+            ...VOICE_SAMPLES.map(name => [`voice_${name}`, `assets/audio/voice/voice_${name}.mp3`])
+        ];
+        const worker = async () => {
+            while (queue.length) {
+                const [name, url] = queue.shift();
+                await load(name, url);
+            }
+        };
+        for (let i = 0; i < 5; i++) worker();
     }
 
     /**
@@ -215,14 +233,21 @@ export class AudioManager {
      */
     playSample(name, { volume = 1, loop = false, rate = 1, throttleMs = 0, bus = 'sfx', robot = false } = {}) {
         if (!this.isInitialized || this.isMuted) return null;
-        const buffer = this.samples[name];
-        if (!buffer) return null;
 
+        // Throttle BEFORE the buffer check, so the procedural fallback a
+        // missing sample falls back to is rate-limited just the same
         if (throttleMs > 0) {
             const last = this._lastSampleTime[name] || 0;
             if (performance.now() - last < throttleMs) return true; // handled, but skip
             this._lastSampleTime[name] = performance.now();
         }
+
+        const buffer = this.samples[name];
+        if (!buffer) return null;
+
+        // Voice cap: a big chain reaction shouldn't stack dozens of sources
+        // (loops — ambience-style — are exempt)
+        if (!loop && this.activeVoices >= MAX_VOICES) return true;
 
         this.resume();
         const ctx = this.audioContext;
@@ -245,10 +270,17 @@ export class AudioManager {
             lfo.connect(ring.gain);
             gain.connect(ring);
             lfo.start();
-            lfo.stop(ctx.currentTime + buffer.duration / rate + 0.1);
+            // The modulator lives exactly as long as the line (a looping
+            // line would otherwise go silent after its first cycle)
+            if (loop) src.addEventListener('ended', () => { try { lfo.stop(); } catch { /* stopped */ } });
+            else lfo.stop(ctx.currentTime + buffer.duration / rate + 0.1);
             out = ring;
         }
         out.connect(bus === 'voice' ? this.voiceBus : this.sfxBus);
+        if (!loop) {
+            this.activeVoices++;
+            src.addEventListener('ended', () => { this.activeVoices--; });
+        }
         src.start();
         return src;
     }
@@ -281,6 +313,7 @@ export class AudioManager {
     async playAmbient(themeId) {
         this.stopAmbient();
         if (!themeId || !this.isInitialized) return;
+        this.resume();
 
         const token = ++this._ambientToken;
 
@@ -288,13 +321,19 @@ export class AudioManager {
         if (buffer === undefined) {
             try {
                 const res = await fetch(`assets/audio/ambient/ambient_${themeId}.mp3`);
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const decoded = await this.audioContext.decodeAudioData(await res.arrayBuffer());
-                buffer = this._makeSeamlessLoop(decoded);
+                if (res.status === 404) {
+                    buffer = null; // asset really missing → stay silent for good
+                } else {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const decoded = await this.audioContext.decodeAudioData(await res.arrayBuffer());
+                    buffer = this._makeSeamlessLoop(decoded);
+                }
+                this._ambientBuffers[themeId] = buffer;
             } catch {
-                buffer = null; // missing asset → stay silent
+                // Transient (offline, aborted, decode hiccup): don't cache,
+                // the next match tries again
+                buffer = null;
             }
-            this._ambientBuffers[themeId] = buffer;
         }
 
         // A stopAmbient()/playAmbient() may have happened while decoding
@@ -324,6 +363,13 @@ export class AudioManager {
         if (!this.ambient) return;
         const { src, fade } = this.ambient;
         this.ambient = null;
+        // A suspended context's clock is frozen: a scheduled fade-out would
+        // never arrive and the loop would linger — stop it outright
+        if (this.audioContext.state !== 'running') {
+            try { src.stop(); } catch { /* already stopped */ }
+            try { fade.disconnect(); } catch { /* already gone */ }
+            return;
+        }
         try {
             const t = this.audioContext.currentTime;
             fade.gain.cancelScheduledValues(t);
@@ -475,6 +521,10 @@ export class AudioManager {
      * Stop/Pause music
      */
     stopMusic() {
+        if (this.themeTimeout) {
+            clearTimeout(this.themeTimeout);
+            this.themeTimeout = null;
+        }
         if (this.music) {
             this.music.pause();
         }
@@ -677,9 +727,10 @@ export class AudioManager {
         osc.start(now);
         osc.stop(now + 0.35);
 
-        // Jet flyby sound (delayed)
-        setTimeout(() => {
-            const now2 = ctx.currentTime;
+        // Jet flyby sound (delayed — scheduled on the audio clock, not a
+        // timer, so it stays in time with the beep)
+        {
+            const now2 = now + 0.3;
             const noise = this._createNoise(0.8);
             const filter = ctx.createBiquadFilter();
             filter.type = 'bandpass';
@@ -698,7 +749,7 @@ export class AudioManager {
             gain2.connect(this.sfxBus);
             noise.start(now2);
             noise.stop(now2 + 0.8);
-        }, 300);
+        }
     }
 
     _playTeleport(now) {
@@ -968,9 +1019,9 @@ export class AudioManager {
         osc.start(now);
         osc.stop(now + 0.1);
 
-        // "Oof" voice-like sound
-        setTimeout(() => {
-            const now2 = ctx.currentTime;
+        // "Oof" voice-like sound, 50 ms later on the audio clock
+        {
+            const now2 = now + 0.05;
             const osc2 = ctx.createOscillator();
             osc2.type = 'sawtooth';
             osc2.frequency.setValueAtTime(180, now2);
@@ -990,7 +1041,7 @@ export class AudioManager {
             gain2.connect(this.sfxBus);
             osc2.start(now2);
             osc2.stop(now2 + 0.15);
-        }, 50);
+        }
     }
 
     /**
@@ -1323,18 +1374,21 @@ export class AudioManager {
 
     // ==================== HELPERS ====================
 
+    /**
+     * A white-noise source. Every call shares one 2 s noise buffer (filled
+     * once), looped so longer sounds work too; callers stop() it.
+     */
     _createNoise(duration) {
         const ctx = this.audioContext;
-        const bufferSize = ctx.sampleRate * duration;
-        const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-        const output = buffer.getChannelData(0);
-
-        for (let i = 0; i < bufferSize; i++) {
-            output[i] = Math.random() * 2 - 1;
+        if (!this._noiseBuffer) {
+            const size = Math.floor(ctx.sampleRate * 2);
+            this._noiseBuffer = ctx.createBuffer(1, size, ctx.sampleRate);
+            const output = this._noiseBuffer.getChannelData(0);
+            for (let i = 0; i < size; i++) output[i] = Math.random() * 2 - 1;
         }
-
         const whiteNoise = ctx.createBufferSource();
-        whiteNoise.buffer = buffer;
+        whiteNoise.buffer = this._noiseBuffer;
+        whiteNoise.loop = duration > 2;
         return whiteNoise;
     }
 }

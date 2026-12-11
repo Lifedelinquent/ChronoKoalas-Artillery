@@ -37,7 +37,19 @@ export class MatchStats {
 
     /** Who gets credit for damage right now. */
     currentAttacker() {
+        if (this.attacker === false) return null; // environmental damage
         return this.attacker || this.game.getCurrentKoala() || null;
+    }
+
+    /** Run fn with nobody credited (sudden-death poison, forfeits). */
+    withoutAttacker(fn) {
+        const prev = this.attacker;
+        this.attacker = false;
+        try {
+            return fn();
+        } finally {
+            this.attacker = prev;
+        }
     }
 
     /** Run fn with an explicit attacker (projectile impacts). */
@@ -57,6 +69,7 @@ export class MatchStats {
         if (this.turnTeam) this.entry(this.turnTeam).turns++;
         this.turnDamage = 0;
         this.shotHit = false;
+        this.shotThisTurn = false;
     }
 
     flushTurn() {
@@ -71,6 +84,7 @@ export class MatchStats {
         if (!e) return;
         e.shots++;
         this.shotHit = false;
+        this.shotThisTurn = true;
         if (projectile) {
             projectile.statOrigin = { x: koala.x, y: koala.y };
         }
@@ -89,7 +103,9 @@ export class MatchStats {
         } else {
             a.damageDealt += amount;
             if (attacker.team === this.turnTeam) this.turnDamage += amount;
-            if (!this.shotHit && attacker.team === this.turnTeam) {
+            // A hit only counts against a shot actually taken this turn
+            // (otherwise burns/knock-on damage pushed accuracy past 100%)
+            if (!this.shotHit && this.shotThisTurn && attacker.team === this.turnTeam) {
                 this.shotHit = true;
                 a.hits++;
             }
@@ -140,7 +156,7 @@ export class MatchStats {
                 color: team.color,
                 alive: team.isAlive(),
                 ...e,
-                accuracy: e.shots ? Math.round((e.hits / e.shots) * 100) : 0
+                accuracy: e.shots ? Math.min(100, Math.round((e.hits / e.shots) * 100)) : 0
             };
         });
 

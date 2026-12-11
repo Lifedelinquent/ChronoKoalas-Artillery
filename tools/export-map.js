@@ -54,7 +54,8 @@
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Revoking right away can cancel the download (Firefox/Safari)
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
 
     console.log('✅ Map exported successfully as Zoo_Map.koalamap!');
 })();

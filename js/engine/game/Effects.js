@@ -7,12 +7,35 @@
 
 import { getSettings } from '../../utils/Settings.js';
 
+/**
+ * Copy particle data onto a particle object, always writing EVERY field in
+ * the same order, so pooled particles keep one hidden class (no `delete`,
+ * which drops V8 objects into slow dictionary mode).
+ */
+function writeParticle(p, d) {
+    p.type = d.type;
+    p.x = d.x;
+    p.y = d.y;
+    p.vx = d.vx ?? 0;
+    p.vy = d.vy ?? 0;
+    p.size = d.size ?? 3;
+    p.color = d.color ?? '#fff';
+    p.lifetime = d.lifetime ?? 1;
+    p.time = d.time ?? 0;
+    p.alpha = d.alpha ?? 1;
+    p.radius = d.radius ?? 0;
+    p.maxRadius = d.maxRadius ?? 0;
+    p.text = d.text ?? '';
+    return p;
+}
+
 export const Effects = {
     /**
      * Create explosion visual
      */
     createExplosion(x, y, radius) {
-        this.particles.push({
+        // Through addParticle so it respects maxParticles
+        this.addParticle({
             type: 'explosion',
             x, y, radius,
             maxRadius: radius,
@@ -101,26 +124,17 @@ export const Effects = {
      * Add a particle with limit enforcement
      */
     addParticle(particleData) {
-        // Remove oldest particles if at limit
-        while (this.particles.length >= this.maxParticles) {
-            const removed = this.particles.shift();
-            if (this.particlePool.length < this.maxPoolSize) {
-                this.particlePool.push(removed);
-            }
+        const list = this.particles;
+        // At the limit: recycle a live particle in place (a rotating
+        // cursor approximates "oldest" now that removal is swap-and-pop)
+        if (list.length >= this.maxParticles && list.length > 0) {
+            this._particleEvict = ((this._particleEvict || 0) + 1) % list.length;
+            writeParticle(list[this._particleEvict], particleData);
+            return;
         }
 
-        let p;
-        if (this.particlePool.length > 0) {
-            p = this.particlePool.pop();
-            // Clear all old properties to prevent ghost behaviors (e.g. retained velocities)
-            for (const key in p) delete p[key];
-            // Copy all new properties to recycled object
-            Object.assign(p, particleData);
-        } else {
-            p = { ...particleData };
-        }
-
-        this.particles.push(p);
+        const p = this.particlePool.length > 0 ? this.particlePool.pop() : {};
+        list.push(writeParticle(p, particleData));
     },
 
     /**
@@ -135,7 +149,9 @@ export const Effects = {
         const screen = document.getElementById('game-screen');
         if (!screen) return;
 
+        this.clearSuddenDeathBanner();
         const banner = document.createElement('div');
+        this._suddenDeathBanner = banner;
         banner.textContent = '💀 SUDDEN DEATH 💀';
         banner.style.cssText = [
             'position:absolute',
@@ -160,7 +176,14 @@ export const Effects = {
             { opacity: 0, transform: 'translate(-50%,-50%) scale(1)' }
         ], { duration: 3000, easing: 'ease-out' });
 
-        setTimeout(() => banner.remove(), 3000);
+        this._suddenDeathBannerTimer = setTimeout(() => this.clearSuddenDeathBanner(), 3000);
+    },
+
+    /** Remove the sudden-death banner (also on reset/teardown). */
+    clearSuddenDeathBanner() {
+        clearTimeout(this._suddenDeathBannerTimer);
+        this._suddenDeathBanner?.remove();
+        this._suddenDeathBanner = null;
     },
 
     createFloatingText(x, y, text, color = '#fff') {
@@ -182,14 +205,23 @@ export const Effects = {
      * Update particles
      */
     updateParticles(dt) {
-        for (let i = this.particles.length - 1; i >= 0; i--) {
-            const p = this.particles[i];
+        const list = this.particles;
+        // Damping per 1/60 s, scaled to the actual step
+        const steps = dt * 60;
+        const damp98 = Math.pow(0.98, steps);
+        const damp97 = Math.pow(0.97, steps);
+        const damp95 = Math.pow(0.95, steps);
+        for (let i = list.length - 1; i >= 0; i--) {
+            const p = list[i];
             p.time += dt;
 
-            if (p.time >= p.lifetime) {
-                const removed = this.particles.splice(i, 1)[0];
+            // (!(a < b) also retires a particle whose time went NaN)
+            if (!(p.time < p.lifetime)) {
+                // Swap-and-pop: O(1) removal
+                const last = list.pop();
+                if (i < list.length) list[i] = last;
                 if (this.particlePool.length < this.maxPoolSize) {
-                    this.particlePool.push(removed);
+                    this.particlePool.push(p);
                 }
                 continue;
             }
@@ -202,15 +234,15 @@ export const Effects = {
                 p.alpha = 1 - (p.time / p.lifetime);
             } else if (p.type === 'floatingText') {
                 p.y += p.vy * dt;
-                p.vy *= 0.98; // Slow down
+                p.vy *= damp98; // Slow down
             } else if (p.type === 'spark') {
-                p.vx *= 0.95;
-                p.vy *= 0.95;
+                p.vx *= damp95;
+                p.vy *= damp95;
                 p.vy += 100 * dt; // Light gravity
                 p.x += p.vx * dt;
                 p.y += p.vy * dt;
             } else if (p.type === 'smoke') {
-                p.vx *= 0.97;
+                p.vx *= damp97;
                 p.vy -= 30 * dt; // Drift upward
                 p.x += p.vx * dt;
                 p.y += p.vy * dt;

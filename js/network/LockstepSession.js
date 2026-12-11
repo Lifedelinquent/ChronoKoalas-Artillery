@@ -146,6 +146,7 @@ export class LockstepSession {
         // Out-of-band commands waiting for a driver to put them in the stream
         this.pendingInject = new Map();
         this.appliedInject = new Set();
+        this.issuedInject = new Map(); // host: out-of-band commands it issued
         this.injectSeq = 0;
         // Host: slots whose player is currently disconnected
         this.absent = new Set();
@@ -218,7 +219,8 @@ export class LockstepSession {
      */
     acceptsLocalInput() {
         return !this.destroyed && this.isLive() && this.isDriver() &&
-            this.awaiting === null && this.turnPending === null && !this.game.isGameOver;
+            this.awaiting === null && this.turnPending === null && !this.game.isGameOver &&
+            !this.game.isPaused;
     }
 
     // ==================== LOCAL INPUT (driver) ====================
@@ -270,7 +272,12 @@ export class LockstepSession {
      */
     pump(accumulator) {
         const g = this.game;
-        if (this.destroyed || g.isGameOver) return 0;
+        if (this.destroyed || g.isGameOver) {
+            // The match ended while we were catching up: give the sound back
+            // and drop the catch-up banner
+            this.setFastForward(false);
+            return 0;
+        }
 
         const backlog = this.confirmed - g.frame;
         this.setFastForward(backlog > CATCHUP_FRAMES);
@@ -378,8 +385,16 @@ export class LockstepSession {
         const sections = diffTurnStates(captureTurnState(g), msg.state);
         this.adoptHostState(msg);
 
-        // The host has seen nothing past this frame: forget what we had
-        while (this.log.length && this.log[this.log.length - 1][0] >= msg.frame) this.log.pop();
+        // The host has seen nothing past this frame: forget what we had. An
+        // out-of-band command (forfeit) dropped here hasn't happened on the
+        // host's timeline either: put it back in the queue, or it's lost
+        while (this.log.length && this.log[this.log.length - 1][0] >= msg.frame) {
+            const e = this.log.pop();
+            if (e[1] === 'n') {
+                this.appliedInject.delete(e[2]);
+                this.pendingInject.set(e[2], e[3]);
+            }
+        }
         this.readIndex = this.log.length;
         this.confirmed = msg.frame;
         this.outFrom = msg.frame;
@@ -394,7 +409,8 @@ export class LockstepSession {
             // Hold at this frame until the host's mask is in
             this.awaiting = msg.turn;
             this.terrainWait = { turn: msg.turn, since: performance.now() };
-            this.send('tr', { turn: msg.turn });
+            // Mid-turn: ask for the mask as of the beacon frame
+            this.send('tr', { turn: msg.turn, frame: msg.frame });
         }
     }
 
@@ -536,6 +552,7 @@ export class LockstepSession {
     inject(cmd) {
         if (!this.isHost) return;
         const id = `i${++this.injectSeq}`;
+        this.issuedInject.set(id, cmd);
         this.pendingInject.set(id, cmd);
         this.send('inj', { id, cmd });
     }
@@ -605,20 +622,63 @@ export class LockstepSession {
         }
     }
 
-    onFrames(msg, fromPeer) {
-        if (!Array.isArray(msg.c) || !(msg.b >= msg.a)) return;
+    /** A frame batch entry we can safely log and replay. */
+    validEntry(e, a, b) {
+        if (!Array.isArray(e) || !Number.isInteger(e[0]) || e[0] < a || e[0] >= b) return false;
+        const code = e[1];
+        if (!DECODE[code]) return false;
+        switch (code) {
+            case 'p': case 'r': case 's': return typeof e[2] === 'string' && e[2].length <= 32;
+            case 'm': case 'd': return Number.isFinite(e[2]) && Number.isFinite(e[3]);
+            case 'n': return typeof e[2] === 'string' && !!e[3] && typeof e[3] === 'object';
+            default: return true;
+        }
+    }
 
-        if (msg.a !== this.confirmed) {
-            if (msg.b <= this.confirmed) return; // duplicate of frames we have
-            console.error(`[lockstep] frame gap: have ${this.confirmed}, got [${msg.a}, ${msg.b})`);
-            // The sender's stream no longer lines up with the match: it has
-            // to rebuild from the host's log
-            if (this.isHost && fromPeer) this.sendTo(fromPeer, 'rs', {});
-            else this.onBroken?.();
+    onFrames(msg, fromPeer) {
+        if (!Array.isArray(msg.c) || !Number.isInteger(msg.a) || !Number.isInteger(msg.b) ||
+            msg.a < 0 || msg.b < msg.a || msg.b - msg.a > 60 * 60) return;
+
+        // Host: frames only count from the player whose turn it is (or, for
+        // an out-of-band forfeit, nobody but the host authors those)
+        if (this.isHost && fromPeer) {
+            const slot = this.transport.slotOfPeer?.(fromPeer);
+            if (slot !== undefined && slot !== this.driverSlot()) {
+                console.warn(`[lockstep] ignoring frames from slot ${slot} (driver is ${this.driverSlot()})`);
+                return;
+            }
+            // A forfeit in a guest's stream must be one the host issued
+            for (const e of msg.c) {
+                if (!Array.isArray(e) || e[1] !== 'n') continue;
+                if (!this.issuedInject.has(e[2])) {
+                    console.warn('[lockstep] ignoring frames with an unknown out-of-band command');
+                    return;
+                }
+                e[3] = this.issuedInject.get(e[2]);
+            }
+        }
+        if (!msg.c.every(e => this.validEntry(e, msg.a, msg.b))) {
+            console.warn(`[lockstep] dropping malformed frame batch [${msg.a}, ${msg.b})`);
             return;
         }
 
-        for (const e of msg.c) this.log.push(e);
+        let entries = msg.c;
+        if (msg.a !== this.confirmed) {
+            if (msg.b <= this.confirmed) return; // duplicate of frames we have
+            if (msg.a < this.confirmed) {
+                // Overlaps what we have: keep only the new tail
+                entries = entries.filter(e => e[0] >= this.confirmed);
+            } else {
+                console.error(`[lockstep] frame gap: have ${this.confirmed}, got [${msg.a}, ${msg.b})`);
+                // The sender's stream no longer lines up with the match: it
+                // has to rebuild from the host's log
+                if (this.isHost && fromPeer) this.sendTo(fromPeer, 'rs', {});
+                else this.onBroken?.();
+                return;
+            }
+        }
+
+        for (const e of entries) this.log.push(e);
         this.confirmed = msg.b;
         this.outFrom = msg.b;
 
@@ -630,13 +690,15 @@ export class LockstepSession {
         if (!this.isHost || !fromPeer) return;
         const sync = this.hostSyncs.get(msg.turn);
         const terrain = this.game.terrain;
+        // A turn-start repair counts edits from where that turn started: any
+        // edit made since is replayed by the guest anyway (carving a hole
+        // twice is harmless). A mid-turn (beacon) repair restarts from the
+        // beacon frame, so it must get the hashes that go with the mask now.
+        const turnStart = sync && (msg.frame === undefined || msg.frame === sync.frame);
         this.sendTo(fromPeer, 'tt', {
             turn: msg.turn,
             runs: terrain.encodeMask(),
-            // Count edits from where that turn started: any edit made since
-            // is replayed by the guest anyway (carving a hole twice is
-            // harmless)
-            hashes: sync ? sync.state.terrain : [terrain.baseHash, terrain.opHash, terrain.opCount]
+            hashes: turnStart ? sync.state.terrain : [terrain.baseHash, terrain.opHash, terrain.opCount]
         });
     }
 

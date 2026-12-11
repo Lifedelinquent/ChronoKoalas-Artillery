@@ -130,6 +130,13 @@ export const RopeSystem = {
     updateRopeSwing(rs, dt) {
         const koala = rs.koala;
 
+        // The anchor was blown away (no ground left around the hook): the
+        // rope can't hang from thin air — let go
+        if (!this.ropeAnchorHolds(rs.pivots[0])) {
+            this.releaseRope();
+            return;
+        }
+
         // Held actions: the player's input, the CPU's virtual pad, or
         // (online) the turn owner's command stream
         const control = this.getControl();
@@ -141,7 +148,9 @@ export const RopeSystem = {
         koala.vx += swing * rs.swingAccel * dt;
 
         // Up/down: climb the rope. Total rope (wrapped + free) caps at maxLength.
-        const used = rs.pivots.reduce((sum, p) => sum + p.consumed, 0);
+        let used = 0;
+        for (let i = 0; i < rs.pivots.length; i++) used += rs.pivots[i].consumed;
+        const prevLength = rs.length;
         if (control.isHeld('aimUp')) {
             rs.length = Math.max(ROPE_MIN_LENGTH, rs.length - rs.climbSpeed * dt);
         }
@@ -179,6 +188,9 @@ export const RopeSystem = {
             koala.y = prevY;
             koala.vx *= -0.3;
             koala.vy *= -0.3;
+            // Climbing into a ceiling: the rope can't have got shorter
+            // either, or next frame's constraint drags us back into it
+            rs.length = prevLength;
         }
 
         // Swung into the drink: let go, normal physics handles the splash
@@ -216,10 +228,13 @@ export const RopeSystem = {
             const p = rs.pivots[rs.pivots.length - 1];
             const hit = this.ropeRaycast(p.x, p.y, hx, hy);
             if (!hit) break;
-            const consumed = Math.hypot(hit.x - p.x, hit.y - p.y);
-            if (consumed < 3) break; // degenerate corner right at the pivot
-            rs.pivots.push({ x: hit.x, y: hit.y, consumed });
-            rs.length = Math.max(8, rs.length - consumed);
+            const dist = Math.hypot(hit.x - p.x, hit.y - p.y);
+            if (dist < 3) break; // degenerate corner right at the pivot
+            // Record what the bend ACTUALLY took (the length floors at 8),
+            // so unwrapping gives back exactly that and the rope can't grow
+            const before = rs.length;
+            rs.length = Math.max(8, rs.length - dist);
+            rs.pivots.push({ x: hit.x, y: hit.y, consumed: before - rs.length });
         }
     },
 
@@ -256,9 +271,25 @@ export const RopeSystem = {
      */
     ropeBodyCollides(koala) {
         const half = koala.height / 2 - 3;
-        return this.terrain.checkCollision(koala.x, koala.y) ||
-            this.terrain.checkCollision(koala.x, koala.y - half) ||
-            this.terrain.checkCollision(koala.x, koala.y + half);
+        const side = koala.width / 2 - 3;
+        const t = this.terrain;
+        return t.checkCollision(koala.x, koala.y) ||
+            t.checkCollision(koala.x, koala.y - half) ||
+            t.checkCollision(koala.x, koala.y + half) ||
+            t.checkCollision(koala.x - side, koala.y) ||
+            t.checkCollision(koala.x + side, koala.y);
+    },
+
+    /** Is there still terrain right next to the rope's anchor point? */
+    ropeAnchorHolds(pivot) {
+        if (!pivot) return false;
+        const t = this.terrain;
+        for (let dy = -4; dy <= 4; dy += 2) {
+            for (let dx = -4; dx <= 4; dx += 2) {
+                if (t.checkCollision(pivot.x + dx, pivot.y + dy)) return true;
+            }
+        }
+        return false;
     },
 
     /**

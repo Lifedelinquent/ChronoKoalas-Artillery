@@ -128,6 +128,9 @@ export function shade(color, amt) {
 
 // Static shapes, built once
 let HEAD_PATH = null;
+// Cheap clip for the face plane: the plain head ellipse (clipping to the
+// 96-vertex tufted outline every frame was the costly part)
+let HEAD_CLIP = null;
 let EAR_PATH = null;
 let TORSO_PATH = null;
 
@@ -148,6 +151,9 @@ function buildPaths() {
         if (i === 0) HEAD_PATH.moveTo(x, y); else HEAD_PATH.lineTo(x, y);
     }
     HEAD_PATH.closePath();
+
+    HEAD_CLIP = new Path2D();
+    HEAD_CLIP.ellipse(0, 0, HEAD_RX, HEAD_RY, 0, 0, TAU);
 
     // Ear (right-hand ear; mirrored for the back ear): a big fluffy disc
     EAR_PATH = new Path2D();
@@ -333,6 +339,9 @@ function drawArm(ctx, s, h, color) {
     drawPaw(ctx, h[0], h[1], color);
 }
 
+// footPos writes here (no object per call; callers read it immediately)
+const FOOT = { fx: 0, fy: 0, rot: 0 };
+
 function footPos(P, side) {
     const L = P.legs;
     let fx = side > 0 ? 4.6 : -3.4;
@@ -361,7 +370,10 @@ function footPos(P, side) {
             rot = Math.sin(ph) * 0.25 * L.amt;
         }
     }
-    return { fx, fy, rot };
+    FOOT.fx = fx;
+    FOOT.fy = fy;
+    FOOT.rot = rot;
+    return FOOT;
 }
 
 function drawLeg(ctx, P, side, leg, foot) {
@@ -481,38 +493,48 @@ function drawTorso(ctx, P, team) {
     ctx.restore();
 }
 
+// Scratch buffers for drawScarf (no arrays/objects allocated per frame)
+const SCARF_TAILS = [
+    { len: 4.6, w0: 3.4, off: 0 },
+    { len: 3.4, w0: 2.6, off: 0.45 }
+];
+let scarfX = new Float64Array(16), scarfY = new Float64Array(16);
+
 function drawScarf(ctx, P, team) {
     const angles = P.scarf;
-    if (!angles) return;
+    if (!angles || angles.length === 0) return;
     const ax = -6, ay = -4;
-    const tails = [
-        { len: 4.6, w0: 3.4, off: 0 },
-        { len: 3.4, w0: 2.6, off: 0.45 }
-    ];
-    for (let ti = tails.length - 1; ti >= 0; ti--) {
-        const tl = tails[ti];
-        const pts = [{ x: ax, y: ay }];
+    const n = angles.length + 1; // points along the tail
+    if (scarfX.length < n) { scarfX = new Float64Array(n * 2); scarfY = new Float64Array(n * 2); }
+    const px = scarfX, py = scarfY;
+    const lastA = angles[angles.length - 1];
+
+    for (let ti = SCARF_TAILS.length - 1; ti >= 0; ti--) {
+        const tl = SCARF_TAILS[ti];
+        px[0] = ax; py[0] = ay;
         for (let i = 0; i < angles.length; i++) {
             const a = angles[i] + tl.off * (i + 1) * 0.5;
-            const p = pts[i];
-            pts.push({ x: p.x + Math.cos(a) * tl.len, y: p.y + Math.sin(a) * tl.len });
+            px[i + 1] = px[i] + Math.cos(a) * tl.len;
+            py[i + 1] = py[i] + Math.sin(a) * tl.len;
         }
-        const left = [], right = [];
-        for (let i = 0; i < pts.length; i++) {
-            const a = i < angles.length ? angles[i] : angles[angles.length - 1];
-            const w = tl.w0 * (1 - i / (pts.length) * 0.55) / 2;
-            const nx = -Math.sin(a) * w, ny = Math.cos(a) * w;
-            left.push([pts[i].x + nx, pts[i].y + ny]);
-            right.push([pts[i].x - nx, pts[i].y - ny]);
-        }
+        const halfW = (i) => tl.w0 * (1 - i / n * 0.55) / 2;
+
         ctx.beginPath();
-        ctx.moveTo(left[0][0], left[0][1]);
-        for (let i = 1; i < left.length; i++) ctx.lineTo(left[i][0], left[i][1]);
+        // Left edge, out to the tip
+        for (let i = 0; i < n; i++) {
+            const a = i < angles.length ? angles[i] : lastA;
+            const w = halfW(i);
+            const x = px[i] - Math.sin(a) * w, y = py[i] + Math.cos(a) * w;
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
         // Notched tip
-        const tip = pts[pts.length - 1];
-        const la = angles[angles.length - 1];
-        ctx.lineTo(tip.x - Math.cos(la) * 1.2, tip.y - Math.sin(la) * 1.2);
-        for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i][0], right[i][1]);
+        ctx.lineTo(px[n - 1] - Math.cos(lastA) * 1.2, py[n - 1] - Math.sin(lastA) * 1.2);
+        // Right edge, back to the knot
+        for (let i = n - 1; i >= 0; i--) {
+            const a = i < angles.length ? angles[i] : lastA;
+            const w = halfW(i);
+            ctx.lineTo(px[i] + Math.sin(a) * w, py[i] - Math.cos(a) * w);
+        }
         ctx.closePath();
         ctx.fillStyle = ti === 0 ? shade(team, -0.12) : shade(team, -0.3);
         ctx.fill();
@@ -593,7 +615,7 @@ function drawHead(ctx, P, team) {
     const fy = P.look.y * 0.6;
 
     ctx.save();
-    ctx.clip(HEAD_PATH);
+    ctx.clip(HEAD_CLIP);
     ctx.fillStyle = CREAM;
     ctx.beginPath();
     ctx.ellipse(2.6 + fx, 7.4 + fy, 7.4, 4.9, 0, 0, TAU);
@@ -1190,15 +1212,23 @@ export function drawHeldProp(ctx, id, angle, t) {
             ctx.stroke();
             break;
         case 'dragonball': {
+            // One cached unit gradient, scaled for the pulse (instead of a
+            // new radial gradient every frame)
             const pulse = 1 + Math.sin(t * 12) * 0.12;
-            const g = ctx.createRadialGradient(6, 0, 0.5, 6, 0, 6 * pulse);
-            g.addColorStop(0, '#fffbe0');
-            g.addColorStop(0.4, '#ffd54a');
-            g.addColorStop(1, 'rgba(255,140,0,0)');
-            ctx.fillStyle = g;
+            ctx.save();
+            ctx.translate(6, 0);
+            ctx.scale(pulse, pulse);
+            ctx.fillStyle = grad(ctx, 'dragonball', () => {
+                const g = ctx.createRadialGradient(0, 0, 0.5 / pulse, 0, 0, 6);
+                g.addColorStop(0, '#fffbe0');
+                g.addColorStop(0.4, '#ffd54a');
+                g.addColorStop(1, 'rgba(255,140,0,0)');
+                return g;
+            });
             ctx.beginPath();
-            ctx.arc(6, 0, 6 * pulse, 0, TAU);
+            ctx.arc(0, 0, 6, 0, TAU);
             ctx.fill();
+            ctx.restore();
             break;
         }
         case 'firepunch': {
@@ -1332,8 +1362,12 @@ export class KoalaAnimator {
         const teamKey = koala.team || koala;
         let byTeam = map.get(teamKey);
         if (!byTeam) { byTeam = new Map(); map.set(teamKey, byTeam); }
-        let s = byTeam.get(koala.name);
-        if (!s) { s = newState(koala, this.now); byTeam.set(koala.name, s); }
+        // Per-team slot index (survives the per-frame copies instant replay
+        // makes); names only as a fallback — two same-named koalas in one
+        // team must not share a face
+        const key = koala.slotIndex ?? koala.name;
+        let s = byTeam.get(key);
+        if (!s) { s = newState(koala, this.now); byTeam.set(key, s); }
         return s;
     }
 
@@ -1611,33 +1645,44 @@ export class KoalaAnimator {
         let legMode = 'ground';
         if (!onGround) legMode = (onRope || chute || vy > -30) ? 'dangle' : 'tuck';
 
-        return {
-            t, flip, seed: s.seed,
-            e: s.e,
-            flags: f,
-            exName: ex,
-            look: s.look,
-            blink: blinkAmt,
-            body: {
-                x: (Math.random() - 0.5) * 2 * tremble - recoil * 1.2,
-                bob: Math.abs(Math.sin(s.walkPhase)) * 1.3 * s.walkAmt,
-                hop,
-                lean,
-                breathe: Math.sin(t * 2.4 + s.seed) * (ex === 'asleep' ? 0.045 : 0.025),
-                headX: 0,
-                headY: (Math.random() - 0.5) * tremble,
-                headTilt
-            },
-            legs: { mode: legMode, phase: s.walkPhase, amt: s.walkAmt, kick: t * 14 },
-            arms: { mode: armMode, target: armTarget },
-            ears: { front: s.earF.a, back: s.earB.a },
-            scarf: s.scarf,
-            recoil,
-            holdWeapon,
-            weaponId: weapon?.id,
-            headband: holdWeapon && weapon?.id === 'kamikaze',
-            weapon: null
-        };
+        // One pose object per koala, refilled every frame (no per-frame
+        // allocation of the pose and its five sub-objects)
+        const P = s.pose || (s.pose = {
+            body: {}, legs: {}, arms: {}, ears: {}
+        });
+        P.t = t;
+        P.flip = flip;
+        P.seed = s.seed;
+        P.e = s.e;
+        P.flags = f;
+        P.exName = ex;
+        P.look = s.look;
+        P.blink = blinkAmt;
+        const body = P.body;
+        body.x = (Math.random() - 0.5) * 2 * tremble - recoil * 1.2;
+        body.bob = Math.abs(Math.sin(s.walkPhase)) * 1.3 * s.walkAmt;
+        body.hop = hop;
+        body.lean = lean;
+        body.breathe = Math.sin(t * 2.4 + s.seed) * (ex === 'asleep' ? 0.045 : 0.025);
+        body.headX = 0;
+        body.headY = (Math.random() - 0.5) * tremble;
+        body.headTilt = headTilt;
+        P.legs.mode = legMode;
+        P.legs.phase = s.walkPhase;
+        P.legs.amt = s.walkAmt;
+        P.legs.kick = t * 14;
+        P.arms.mode = armMode;
+        P.arms.target = armTarget;
+        P.ears.front = s.earF.a;
+        P.ears.back = s.earB.a;
+        P.scarf = s.scarf;
+        P.recoil = recoil;
+        P.holdWeapon = holdWeapon;
+        P.weaponId = weapon?.id;
+        P.headband = holdWeapon && weapon?.id === 'kamikaze';
+        P.weapon = null;
+        P.drawHat = null;
+        return P;
     }
 
     /** Pose for a corpse: X eyes, tongue out, limp. */

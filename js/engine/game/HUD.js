@@ -5,6 +5,22 @@
  * method runs with `this` bound to the Game instance.
  */
 
+import { safeColor } from '../../utils/Sanitize.js';
+
+/** Fill the turn indicator with a coloured team-name span plus trailing text. */
+function setTurnIndicator(indicator, team, nameSuffix, trailing, emphasize) {
+    const color = safeColor(team.color);
+    const span = document.createElement('span');
+    span.id = 'current-team';
+    span.style.color = color;
+    if (emphasize) {
+        span.style.fontWeight = 'bold';
+        span.style.textShadow = `0 0 10px ${color}`;
+    }
+    span.textContent = String(team.name ?? '') + nameSuffix;
+    indicator.replaceChildren(span, document.createTextNode(trailing));
+}
+
 export const HUD = {
     /**
      * Build one HUD health bar per team. The markup used to be two static
@@ -24,14 +40,14 @@ export const HUD = {
             const name = document.createElement('span');
             name.className = 'team-name';
             name.textContent = team.name;
-            name.style.color = team.color;
+            name.style.color = safeColor(team.color);
             name.title = team.name;
 
             const bar = document.createElement('div');
             bar.className = 'hp-bar';
             const fill = document.createElement('div');
             fill.className = 'hp-fill';
-            fill.style.background = team.color;
+            fill.style.background = safeColor(team.color);
             bar.appendChild(fill);
 
             const value = document.createElement('span');
@@ -67,20 +83,22 @@ export const HUD = {
                 } else {
                     turnText = 'Enemy Turn';
                 }
-                indicator.innerHTML = `<span id="current-team" style="color: ${team.color}; ${isMyTurn ? 'font-weight: bold; text-shadow: 0 0 10px ' + team.color : ''}">${team.name}</span> - ${turnText}`;
+                setTurnIndicator(indicator, team, '', ` - ${turnText}`, isMyTurn);
             } else {
-                const cpuTag = team.isCPU ? ' 🤖' : '';
-                indicator.innerHTML = `<span id="current-team" style="color: ${team.color}">${team.name}${cpuTag}</span>'s Turn`;
+                setTurnIndicator(indicator, team, team.isCPU ? ' 🤖' : '', "'s Turn", false);
             }
         }
     },
 
     updateTimerDisplay() {
         const el = this.dom.elements.turnTimer;
-        if (el) {
-            el.textContent = Math.ceil(this.turnTimer);
-            el.style.color = this.turnTimer < 10 ? '#e74c3c' : '#f1c40f';
-        }
+        if (!el) return;
+        // Only touch the DOM when the shown second (or its colour) changes
+        const secs = Math.ceil(this.turnTimer);
+        if (secs === this._shownTimerSecs) return;
+        this._shownTimerSecs = secs;
+        el.textContent = secs;
+        el.style.color = this.turnTimer < 10 ? '#e74c3c' : '#f1c40f';
     },
 
     updateWindDisplay() {
@@ -88,7 +106,8 @@ export const HUD = {
         const value = this.dom.elements.windValue;
 
         if (fill) {
-            const absWind = Math.abs(this.wind);
+            // Scheme wind can exceed 1; the gauge saturates at full strength
+            const absWind = Math.min(1, Math.abs(this.wind));
             const widthPercent = absWind * 45; // Max 45% from center
 
             // Remove old classes
@@ -111,7 +130,7 @@ export const HUD = {
             }
 
             // WA-style scrolling chevrons: stronger wind scrolls faster
-            const stripeDuration = absWind > 0.01 ? (1.3 - absWind).toFixed(2) : 0;
+            const stripeDuration = absWind > 0.01 ? Math.max(0.3, 1.3 - absWind).toFixed(2) : 0;
             fill.style.setProperty('--wind-stripe-duration', stripeDuration + 's');
 
             // Gust pulse on the whole gauge whenever the wind changes
@@ -180,7 +199,8 @@ export const HUD = {
 
                 // Cache ammo element on the weapon element itself
                 // This avoids querySelector on every update
-                if (!el._cachedAmmoEl) {
+                // (null is a valid cached value: "no badge" — don't re-query it)
+                if (el._cachedAmmoEl === undefined) {
                     el._cachedAmmoEl = el.querySelector('.ammo-count');
                 }
                 let ammoEl = el._cachedAmmoEl;
@@ -211,7 +231,7 @@ export const HUD = {
                         ammoEl.remove();
                         el._cachedAmmoEl = null; // Clear cache
                     }
-                    el.classList.remove('disabled');
+                    if (el.classList.contains('disabled')) el.classList.remove('disabled');
                 }
             }
         }
@@ -238,20 +258,27 @@ export const HUD = {
                     ammoEl.textContent = `Ammo: ${currentWeapon.ammo}`;
                 }
 
-                // Set icon/image
-                const matchEl = weaponEls.find(el => el.dataset.weapon === currentWeapon.id);
-                if (matchEl) {
-                    const imgEl = matchEl.querySelector('img');
-                    const iconEl = matchEl.querySelector('.weapon-icon');
+                // Set icon/image (only rebuilt when the weapon changes)
+                if (this._cardIconWeaponId !== currentWeapon.id) {
+                    this._cardIconWeaponId = currentWeapon.id;
+                    const matchEl = weaponEls.find(el => el.dataset.weapon === currentWeapon.id);
+                    const imgEl = matchEl?.querySelector('img');
+                    const iconText = matchEl ? matchEl.querySelector('.weapon-icon')?.textContent : currentWeapon.icon;
                     if (imgEl) {
-                        iconContainer.innerHTML = `<img src="${imgEl.getAttribute('src')}" alt="${currentWeapon.name}" style="width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated;">`;
-                    } else if (iconEl) {
-                        iconContainer.innerHTML = `<span class="weapon-icon" style="font-size: 1.4rem;">${iconEl.textContent}</span>`;
+                        const img = document.createElement('img');
+                        img.src = imgEl.getAttribute('src');
+                        img.alt = currentWeapon.name;
+                        img.style.cssText = 'width: 30px; height: 30px; object-fit: contain; image-rendering: pixelated;';
+                        iconContainer.replaceChildren(img);
+                    } else if (iconText) {
+                        const span = document.createElement('span');
+                        span.className = 'weapon-icon';
+                        span.style.fontSize = '1.4rem';
+                        span.textContent = iconText;
+                        iconContainer.replaceChildren(span);
                     } else {
-                        iconContainer.innerHTML = ``;
+                        iconContainer.replaceChildren();
                     }
-                } else {
-                    iconContainer.innerHTML = currentWeapon.icon ? `<span class="weapon-icon" style="font-size: 1.4rem;">${currentWeapon.icon}</span>` : '';
                 }
 
                 // Gray out active weapon card if empty or still locked

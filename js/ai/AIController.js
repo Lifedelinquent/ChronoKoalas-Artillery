@@ -25,6 +25,14 @@
 const GRAVITY = 400;      // matches Physics.gravity
 const WIND_ACCEL = 240;   // matches Physics.windAccel (scaled by game.wind)
 const SPAWN_OFFSET = 30;  // matches fireWeapon's projectile spawn offset
+const LOW_GRAVITY = 0.45; // matches the low-gravity crate buff in Physics
+const TOP_CULL = -500;    // matches ProjectileSystem's out-of-bounds top
+
+// Trajectory simulations per simulation frame while the CPU "thinks". The
+// search is spread over the thinking pause instead of running in one tick
+// (thousands of sims in one frame froze the game). A fixed COUNT, never a
+// time budget, so replays and re-runs step it identically.
+const SIMS_PER_FRAME = 60;
 
 /**
  * Per-difficulty behaviour profiles (index = difficulty 1..5).
@@ -127,10 +135,14 @@ export class AIController {
             this.beginTurn(team);
         }
 
-        // Retreat: scoot away from where our shot is landing
+        // Retreat: scoot away from where our shot is landing — but never
+        // off a cliff or into the water
         if (g.phase === 'retreat' && this.plan && this.plan.retreatDir) {
             this.releaseControls();
-            this.walkKoala(g.getCurrentKoala(), this.plan.retreatDir, dt);
+            const k = g.getCurrentKoala();
+            if (k && this.safeAhead(k, this.plan.retreatDir)) {
+                this.walkKoala(k, this.plan.retreatDir, dt);
+            }
             return;
         }
 
@@ -153,8 +165,7 @@ export class AIController {
         // Shotgun second shot (or any keeps-turn weapon): phase returned to
         // 'aiming' within the same turn after we already fired.
         if (this.state === 'awaitPhase' && g.phase === 'aiming') {
-            this.state = 'thinking';
-            this.stateTimer = 0.6;
+            this.startThinking(0.6);
             this.plan = null;
         }
 
@@ -171,8 +182,22 @@ export class AIController {
         switch (this.state) {
             case 'thinking':
                 this.stateTimer -= dt;
-                if (this.stateTimer <= 0) {
-                    this.decide(team, koala);
+                // Work on the decision during the pause, a slice per frame
+                if (!this.decideJob) {
+                    this.decideJob = this.decideGen(team, koala);
+                    this.decideAction = null;
+                }
+                if (!this.decideAction) {
+                    this.simBudget = SIMS_PER_FRAME;
+                    const step = this.decideJob.next();
+                    if (step.done) this.decideAction = step.value || (() => this.fireSkip());
+                }
+                // Act once the pause is over AND the search has finished
+                if (this.stateTimer <= 0 && this.decideAction) {
+                    const act = this.decideAction;
+                    this.decideJob = null;
+                    this.decideAction = null;
+                    act();
                 }
                 break;
 
@@ -196,11 +221,31 @@ export class AIController {
         this.ropeTried = false;
         this.teleportTried = false;
         this.toolTried = false;
-        this.state = 'thinking';
         // Humanized thinking pause (passive dummies react almost instantly)
-        this.stateTimer = team.aiDifficulty === 0
+        this.startThinking(team.aiDifficulty === 0
             ? 0.4
-            : profile.thinkTime * (0.6 + this.rand() * 0.8);
+            : profile.thinkTime * (0.6 + this.rand() * 0.8));
+    }
+
+    /** Enter the thinking state with a fresh (not yet started) decision. */
+    startThinking(pause) {
+        this.state = 'thinking';
+        this.stateTimer = pause;
+        this.decideJob = null;
+        this.decideAction = null;
+    }
+
+    /** Spend one trajectory sim from this frame's budget; true = yield now. */
+    spendSim() {
+        return --this.simBudget <= 0;
+    }
+
+    /** Ground ahead is walkable (no deadly drop, no water). */
+    safeAhead(koala, dir) {
+        const g = this.game;
+        const aheadX = koala.x + dir * 14;
+        const groundAhead = g.terrain.getGroundBelow(aheadX, koala.y);
+        return !(groundAhead - koala.y > 110 || groundAhead >= g.waterLevel - 5);
     }
 
     profileFor(team) {
@@ -213,46 +258,41 @@ export class AIController {
     // ------------------------------------------------------------------
 
     /**
-     * Pick a target and a weapon, and compute a firing solution.
+     * Pick a target and a weapon, and compute a firing solution. A generator:
+     * the trajectory search yields whenever this frame's sim budget runs
+     * out, and the final value is the action to take when thinking ends.
      */
-    decide(team, koala) {
-        const g = this.game;
-
+    *decideGen(team, koala) {
         // Passive brain (training dummies): always skip
-        if (team.aiDifficulty === 0) {
-            this.fireSkip();
-            return;
-        }
+        if (team.aiDifficulty === 0) return () => this.fireSkip();
 
         const profile = this.profileFor(team);
         const targets = this.rankTargets(team, koala);
-        if (targets.length === 0) {
-            this.fireSkip();
-            return;
-        }
+        if (targets.length === 0) return () => this.fireSkip();
 
         let best = null; // { plan, err }
         for (const target of targets.slice(0, 3)) {
-            const plan = this.planForTarget(team, koala, target, profile);
+            const plan = yield* this.planForTarget(team, koala, target, profile);
             if (plan && (!best || plan.err < best.err)) {
                 best = plan;
             }
             if (best && best.err <= profile.acceptErr) break;
         }
 
-        // Nothing decent found: dig toward them, walk closer, rope out of a
-        // pit or teleport away — else fire the least-bad ballistic solution
-        // anyway (a wild bazooka beats sulking).
-        if (!best || best.err > profile.acceptErr * 2.5) {
-            if (this.tryUtility(team, koala, targets[0], profile, best)) return;
-        }
-
-        if (!best) {
-            this.fireSkip();
-            return;
-        }
-
-        this.executePlan(koala, best);
+        return () => {
+            if (!koala.isAlive) return;
+            // Nothing decent found: dig toward them, walk closer, rope out of
+            // a pit or teleport away — else fire the least-bad ballistic
+            // solution anyway (a wild bazooka beats sulking).
+            if (!best || best.err > profile.acceptErr * 2.5) {
+                if (this.tryUtility(team, koala, targets[0], profile, best)) return;
+            }
+            if (!best) {
+                this.fireSkip();
+                return;
+            }
+            this.executePlan(koala, best);
+        };
     }
 
     // ------------------------------------------------------------------
@@ -405,8 +445,7 @@ export class AIController {
         if (this.state === 'landing') {
             if (!koala || koala.onGround || this.ropeTime > 3 || !koala.isAlive) {
                 this.releaseControls();
-                this.state = 'thinking';
-                this.stateTimer = 0.3;
+                this.startThinking(0.3);
                 this.plan = null;
             }
             return;
@@ -415,8 +454,8 @@ export class AIController {
         // Hook missed (rope gone, back to aiming): think again
         if (!g.ropeState) {
             this.releaseControls();
-            this.state = g.phase === 'aiming' ? 'thinking' : 'awaitPhase';
-            this.stateTimer = 0.3;
+            if (g.phase === 'aiming') this.startThinking(0.3);
+            else this.state = 'awaitPhase';
             return;
         }
         if (g.ropeState.mode !== 'attached') return; // hook still flying
@@ -454,10 +493,11 @@ export class AIController {
         for (let i = 0; i < 80; i++) {
             const p = spots[Math.floor(this.rand() * spots.length)];
             if (p.y > g.waterLevel - 90) continue;
-            if (!g.terrain.isValidTeleportTarget(p.x).valid) continue;
+            // Cheap distance filter first; the column scan only for survivors
             let nearest = Infinity;
             for (const e of enemies) nearest = Math.min(nearest, Math.hypot(e.x - p.x, e.y - p.y));
             if (nearest < 220 || nearest > 750) continue;
+            if (!g.terrain.isValidTeleportTarget(p.x).valid) continue;
             const score = -p.y * 0.5 - Math.abs(nearest - 450) * 0.3 + this.rand() * 40;
             if (!best || score > best.score) best = { x: p.x, y: p.y, score };
         }
@@ -488,7 +528,7 @@ export class AIController {
      * airstrike, direct-fire guns, then the ballistic search.
      * Returns { weaponId, angle, power, timer, err, target, ... } or null.
      */
-    planForTarget(team, koala, target, profile) {
+    *planForTarget(team, koala, target, profile) {
         const g = this.game;
         const dx = target.x - koala.x;
         const dy = target.y - koala.y;
@@ -533,20 +573,37 @@ export class AIController {
             };
         }
 
+        // ---- Dynamite: point-blank and nothing to swing ----
+        if (Math.abs(dx) < 60 && Math.abs(dy) < 40 && profile.weapons.includes('dynamite') &&
+            this.canUse(team, 'dynamite')) {
+            return {
+                weaponId: 'dynamite', angle: dx > 0 ? 0 : Math.PI, power: 0.2,
+                err: 15, target, retreatDir: dx > 0 ? -1 : 1
+            };
+        }
+
+        // ---- Sheep: same level, a walk away, nothing in between ----
+        if (Math.abs(dy) < 70 && dist > 90 && dist < 600 && profile.weapons.includes('sheep') &&
+            this.canUse(team, 'sheep') && this.lineOfSightClear(team, koala, target)) {
+            const dir = dx > 0 ? 1 : -1;
+            return {
+                weaponId: 'sheep', angle: dir > 0 ? -0.35 : Math.PI + 0.35, power: 0.6,
+                err: 30, target, retreatDir: -dir
+            };
+        }
+
         // ---- Ballistic search (bazooka / grenade / mortar / cluster ...) ----
-        return this.ballisticPlan(team, koala, target, profile);
+        return yield* this.ballisticPlan(team, koala, target, profile);
     }
 
     /**
      * Grid-search angle × power over the CPU's ballistic arsenal, simulating
      * true trajectories (gravity + wind + terrain). Returns the best plan.
      */
-    ballisticPlan(team, koala, target, profile) {
-        const g = this.game;
-
+    *ballisticPlan(team, koala, target, profile) {
         // Candidate launchers, in rough preference order
         const timedIds = ['grenade', 'cluster', 'banana', 'holygrenade'];
-        const contactIds = ['bazooka', 'mortar'];
+        const contactIds = ['bazooka', 'mortar', 'petrol'];
         const candidates = [];
         for (const id of contactIds) {
             if (profile.weapons.includes(id) && this.canUse(team, id)) {
@@ -569,12 +626,13 @@ export class AIController {
         let best = null;
         for (const cand of candidates.slice(0, 2)) {
             const weapon = team.weapons[cand.id];
-            const timers = cand.timed
+            // Holy Hand Grenade has no fuse: it goes off once it settles
+            const timers = (cand.timed && !weapon.explodesOnSettle)
                 ? (profile.angleSteps >= 20 ? [2, 3, 4] : [3])
                 : [null];
 
             for (const timer of timers) {
-                const sol = this.searchSolution(koala, target, weapon, timer, profile);
+                const sol = yield* this.searchSolution(koala, target, weapon, timer, profile);
                 if (sol && (!best || sol.err < best.err)) {
                     best = {
                         weaponId: cand.id,
@@ -600,8 +658,14 @@ export class AIController {
      * distance from its predicted impact to the target, with a heavy penalty
      * for shots that land on the shooter or an ally.
      */
-    searchSolution(koala, target, weapon, timer, profile) {
+    *searchSolution(koala, target, weapon, timer, profile) {
         const dir = target.x >= koala.x ? 1 : -1;
+        // Koalas a contact shot would stop on (anyone but the shooter)
+        const blockers = this._blockers || (this._blockers = []);
+        blockers.length = 0;
+        for (const t of this.game.teams) {
+            for (const k of t.koalas) if (k.isAlive && k !== koala) blockers.push(k);
+        }
         const minElev = -1.45; // steep lob
         const maxElev = 0.9;   // shooting downhill
         const powers = [];
@@ -615,7 +679,8 @@ export class AIController {
             const angle = dir > 0 ? elev : Math.PI - elev;
 
             for (const power of powers) {
-                const impact = this.simulateShot(koala, weapon, angle, power, timer);
+                const impact = this.simulateShot(koala, weapon, angle, power, timer, blockers);
+                if (this.spendSim()) yield;
                 if (!impact) continue;
 
                 let err = Math.hypot(impact.x - target.x, impact.y - target.y);
@@ -636,19 +701,29 @@ export class AIController {
      * Timed weapons bounce (approximated) until the fuse pops; contact
      * weapons explode on the first terrain/koala hit.
      */
-    simulateShot(koala, weapon, angle, power, timer) {
+    simulateShot(koala, weapon, angle, power, timer, blockers = null) {
         const g = this.game;
         const speed = (weapon.speed || 0) * Math.max(0.2, power);
-        let x = koala.x + Math.cos(angle) * SPAWN_OFFSET;
-        let y = (koala.y - 10) + Math.sin(angle) * SPAWN_OFFSET;
+        // Same muzzle point the real shot uses
+        const muzzle = g.muzzlePoint
+            ? g.muzzlePoint(koala, angle, SPAWN_OFFSET)
+            : { x: koala.x + Math.cos(angle) * SPAWN_OFFSET, y: (koala.y - 10) + Math.sin(angle) * SPAWN_OFFSET };
+        let x = muzzle.x;
+        let y = muzzle.y;
         let vx = Math.cos(angle) * speed;
         let vy = Math.sin(angle) * speed;
 
-        const grav = GRAVITY * (weapon.gravity ?? 1);
+        // Low-gravity crate buff floats our own shots too
+        const lowGrav = g.getCurrentTeam?.()?.buffs?.lowGravity ? LOW_GRAVITY : 1;
+        const grav = GRAVITY * (weapon.gravity ?? 1) * lowGrav;
         const windA = weapon.affectedByWind !== false ? g.wind * WIND_ACCEL : 0;
         const bounciness = weapon.bounciness || 0.5;
-        const timed = timer != null;
-        const fuse = timed ? timer : Infinity;
+        // Bouncers: fused grenades, and the Holy Hand Grenade (settles, then blows)
+        const timed = timer != null || !!weapon.explodesOnSettle;
+        const fuse = timer != null ? timer : (timed ? 8 : Infinity);
+        // Contact shots stop on the first koala in the way (friendly fire
+        // included — the penalty below then scores it)
+        const stopsOnKoalas = !weapon.noContactExplosion && blockers && blockers.length > 0;
 
         const dt = 1 / 60;
         const maxT = timed ? fuse : 8;
@@ -662,8 +737,16 @@ export class AIController {
             y += vy * dt;
             t += dt;
 
-            if (x < -50 || x > g.worldWidth + 50 || y < -3000) return null;
+            if (x < -50 || x > g.worldWidth + 50 || y < TOP_CULL) return null;
             if (y >= g.waterLevel) return { x, y: g.waterLevel, water: true };
+
+            if (stopsOnKoalas) {
+                for (let i = 0; i < blockers.length; i++) {
+                    const k = blockers[i];
+                    const ddx = x - k.x, ddy = y - k.y;
+                    if (ddx * ddx + ddy * ddy < 400) return { x, y, koala: k };
+                }
+            }
 
             if (g.terrain.checkCollision(x, y)) {
                 if (!timed) return { x, y }; // contact weapon: boom
@@ -721,21 +804,23 @@ export class AIController {
         const x0 = koala.x, y0 = koala.y - 10;
         const dx = target.x - x0, dy = (target.y - 5) - y0;
         const dist = Math.hypot(dx, dy);
-        const steps = Math.ceil(dist / 6);
+        const lenSq = dx * dx + dy * dy || 1;
 
-        for (let i = 1; i < steps; i++) {
-            const x = x0 + (dx * i) / steps;
-            const y = y0 + (dy * i) / steps;
-            if (g.terrain.checkCollision(x, y)) return false;
-
-            // An ally in the firing corridor (but not the target itself)
-            for (const t of g.teams) {
-                if (t.alliance !== team.alliance) continue;
-                for (const k of t.koalas) {
-                    if (!k.isAlive || k === koala) continue;
-                    if (Math.abs(k.x - x) < 16 && Math.abs(k.y - y) < 22) return false;
-                }
+        // An ally in the firing corridor (but not the target itself): one
+        // point-to-segment test per ally instead of one per ray step
+        for (const t of g.teams) {
+            if (t.alliance !== team.alliance) continue;
+            for (const k of t.koalas) {
+                if (!k.isAlive || k === koala || k === target) continue;
+                const u = Math.max(0, Math.min(1, ((k.x - x0) * dx + (k.y - y0) * dy) / lenSq));
+                const cx = x0 + dx * u, cy = y0 + dy * u;
+                if (Math.abs(k.x - cx) < 16 && Math.abs(k.y - cy) < 22) return false;
             }
+        }
+
+        const steps = Math.ceil(dist / 6);
+        for (let i = 1; i < steps; i++) {
+            if (g.terrain.checkCollision(x0 + (dx * i) / steps, y0 + (dy * i) / steps)) return false;
         }
         return true;
     }
@@ -843,7 +928,8 @@ export class AIController {
     updateWalking(koala, dt) {
         this.walkTimer -= dt;
 
-        const moved = this.walkKoala(koala, this.walkDir, dt);
+        // Don't step off a deadly drop before the cliff check below sees it
+        const moved = this.safeAhead(koala, this.walkDir) && this.walkKoala(koala, this.walkDir, dt);
         if (!moved) {
             this.walkStuckTime += dt;
         } else {
@@ -864,8 +950,7 @@ export class AIController {
         }
 
         if (this.walkTimer <= 0 || this.walkStuckTime > 0.4 || cliff) {
-            this.state = 'thinking';
-            this.stateTimer = 0.35;
+            this.startThinking(0.35);
         }
     }
 

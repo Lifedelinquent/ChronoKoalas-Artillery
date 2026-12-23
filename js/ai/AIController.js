@@ -497,7 +497,7 @@ export class AIController {
             let nearest = Infinity;
             for (const e of enemies) nearest = Math.min(nearest, Math.hypot(e.x - p.x, e.y - p.y));
             if (nearest < 220 || nearest > 750) continue;
-            if (!g.terrain.isValidTeleportTarget(p.x).valid) continue;
+            if (!g.terrain.isValidTeleportTarget(p.x, g.waterLevel).valid) continue;
             const score = -p.y * 0.5 - Math.abs(nearest - 450) * 0.3 + this.rand() * 40;
             if (!best || score > best.score) best = { x: p.x, y: p.y, score };
         }

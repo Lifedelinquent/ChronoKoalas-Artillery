@@ -566,13 +566,6 @@ export class AudioManager {
     }
 
     /**
-     * Set master volume (0-1)
-     */
-    setVolume(vol) {
-        this.setCategoryVolume('master', vol);
-    }
-
-    /**
      * Set one mixer channel: 'master' | 'music' | 'ambient' | 'sfx' | 'voice'
      */
     setCategoryVolume(channel, vol) {

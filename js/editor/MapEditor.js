@@ -362,12 +362,12 @@ export class MapEditor {
                 const spawnPoint = { x: Math.round(this.mouse.x), y: Math.round(this.mouse.y) };
                 this.spawns.team1.push(spawnPoint);
                 log.debug('📍 Team 1 Spawn placed:', spawnPoint, 'Total:', this.spawns.team1.length);
-                this.saveToHistory();
+                this.saveToHistory({ terrainChanged: false });
             } else if (this.currentTool === 'spawn2') {
                 const spawnPoint = { x: Math.round(this.mouse.x), y: Math.round(this.mouse.y) };
                 this.spawns.team2.push(spawnPoint);
                 log.debug('📍 Team 2 Spawn placed:', spawnPoint, 'Total:', this.spawns.team2.length);
-                this.saveToHistory();
+                this.saveToHistory({ terrainChanged: false });
             } else {
                 // For brush tools, apply immediately
                 this.applyBrush(this.mouse.x, this.mouse.y);
@@ -379,7 +379,7 @@ export class MapEditor {
                 const index = team.findIndex(s => Math.hypot(s.x - this.mouse.x, s.y - this.mouse.y) < 20);
                 if (index !== -1) {
                     team.splice(index, 1);
-                    this.saveToHistory();
+                    this.saveToHistory({ terrainChanged: false });
                     return;
                 }
             }
@@ -445,6 +445,17 @@ export class MapEditor {
         // Ignore shortcuts while typing in a form control (e.g. the brush slider)
         if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
 
+        // Undo/Redo. Every other Ctrl/Cmd/Alt combination belongs to the
+        // browser (Ctrl+C must not pick the ellipse tool)
+        if (e.ctrlKey || e.metaKey || e.altKey) {
+            const key = e.key.toLowerCase();
+            if (e.altKey || (key !== 'z' && key !== 'y')) return;
+            e.preventDefault();
+            if (key === 'y' || e.shiftKey) this.redo();
+            else this.undo();
+            return;
+        }
+
         // Tool shortcuts
         if (e.key === '1' || e.key === 'd') this.setTool('draw');
         if (e.key === '2' || e.key === 'e') this.setTool('erase');
@@ -457,16 +468,6 @@ export class MapEditor {
         // Brush size
         if (e.key === '[') this.setBrushSize(Math.max(5, this.brushSize - 10));
         if (e.key === ']') this.setBrushSize(Math.min(200, this.brushSize + 10));
-
-        // Undo/Redo
-        if (e.ctrlKey && e.key === 'z') {
-            e.preventDefault();
-            this.undo();
-        }
-        if (e.ctrlKey && e.key === 'y') {
-            e.preventDefault();
-            this.redo();
-        }
 
         // Grid toggle
         if (e.key === 'g') {
@@ -580,9 +581,6 @@ export class MapEditor {
         }
     }
 
-    /**
-     * Add texture to a shape
-     */
     /** A few fixed shades of the terrain colour, for batched speckles. */
     speckleShades(baseColor) {
         this._shadeCache = this._shadeCache || {};
@@ -684,8 +682,11 @@ export class MapEditor {
      * Set the sky/background colour
      */
     setBackground(color) {
+        if (color === this.backgroundColor) return;
         this.backgroundColor = color;
         this.refreshSwatchUI();
+        this.dirty = true;
+        this.saveToHistory({ terrainChanged: false });
     }
 
     /**
@@ -750,15 +751,18 @@ export class MapEditor {
     }
 
     /**
-     * Save current state to history
+     * Save current state to history. Steps that leave the terrain alone
+     * share the previous step's (~11.5 MB) picture.
      */
-    saveToHistory() {
+    saveToHistory({ terrainChanged = true } = {}) {
         // Remove any redo states
         this.history = this.history.slice(0, this.historyIndex + 1);
 
-        // Save terrain as image data, plus the spawn markers
-        const imageData = this.terrainCtx.getImageData(0, 0, this.worldWidth, this.worldHeight);
-        this.history.push({ image: imageData, spawns: this.cloneSpawns() });
+        // Save terrain as image data, plus the spawn markers and sky colour
+        const previous = this.history[this.historyIndex];
+        const image = !terrainChanged && previous ? previous.image
+            : this.terrainCtx.getImageData(0, 0, this.worldWidth, this.worldHeight);
+        this.history.push({ image, spawns: this.cloneSpawns(), backgroundColor: this.backgroundColor });
 
         // Limit history size
         if (this.history.length > this.maxHistory) {
@@ -770,9 +774,7 @@ export class MapEditor {
         this.refreshActionUI();
     }
 
-    /**
-     * Undo last action
-     */
+    /** Copy of the spawn markers, detached from the live ones. */
     cloneSpawns() {
         return {
             team1: this.spawns.team1.map(s => ({ x: s.x, y: s.y })),
@@ -786,9 +788,14 @@ export class MapEditor {
             team1: entry.spawns.team1.map(s => ({ ...s })),
             team2: entry.spawns.team2.map(s => ({ ...s }))
         };
+        this.backgroundColor = entry.backgroundColor;
+        this.refreshSwatchUI();
         this.dirty = true;
     }
 
+    /**
+     * Undo last action
+     */
     undo() {
         if (this.historyIndex > 0) {
             this.historyIndex--;
@@ -1227,7 +1234,14 @@ export class MapEditor {
                 this.terrainCtx.clearRect(0, 0, this.worldWidth, this.worldHeight);
                 this.terrainCtx.drawImage(img, 0, 0);
                 this.placedObjects = mapData.objects || [];
-                this.spawns = mapData.spawns || { team1: [], team2: [] };
+                // Hand-made or older map files may lack one side's spawns
+                const points = (list) => (Array.isArray(list) ? list : [])
+                    .filter(s => Number.isFinite(s?.x) && Number.isFinite(s?.y))
+                    .map(s => ({ x: s.x, y: s.y }));
+                this.spawns = {
+                    team1: points(mapData.spawns?.team1),
+                    team2: points(mapData.spawns?.team2)
+                };
                 this.backgroundColor = mapData.backgroundColor || '#1a1a2e';
                 this.calculateMapBounds();
                 this.saveToHistory();

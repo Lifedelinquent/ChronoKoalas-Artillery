@@ -22,7 +22,7 @@
     <!-- Main Menu Screen -->
     <div id="menu-screen" class="screen active">
         <div class="menu-container">
-            <img src="assets/logo.png" alt="ChronoKoala's Artillery" class="game-logo">
+            <img src="assets/logo.webp" alt="ChronoKoala's Artillery" class="game-logo">
             <p class="tagline">Time Travel. Explosions. Gumleaves.</p>
 
             <div class="menu-buttons">
@@ -273,6 +273,7 @@
                 </div>
                 <div id="net-indicator" class="hidden" title="Connection">●</div>
                 <button id="btn-help" class="hud-btn" title="Controls (H)">?</button>
+                <button id="btn-pause" class="hud-btn" title="Menu (Esc)" aria-label="Menu">⏸</button>
             </div>
         </div>
 
@@ -293,6 +294,9 @@
 
         <!-- Controls cheat sheet -->
         <div id="controls-overlay" class="hidden"></div>
+
+        <!-- In-match menu (PauseMenu.js) -->
+        <div id="pause-menu" class="hidden" role="dialog" aria-label="Menu"></div>
 
         <!-- Weapon Selector (categorized arsenal) -->
         <div id="weapon-bar" class="minimized">

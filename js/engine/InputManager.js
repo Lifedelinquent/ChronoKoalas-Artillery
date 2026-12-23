@@ -28,6 +28,9 @@ export class InputManager {
     // Phases where the pointer steers the crosshair (or the blowtorch)
     static POINTER_PHASES = ['aiming', 'firing', 'armed', 'rope', 'blowtorch'];
 
+    // Phases where the weapon menu can be open
+    static MENU_PHASES = ['aiming', 'armed', 'retreat'];
+
     // Window (seconds of game time) after takeoff in which a second tap of
     // the jump key converts the jump, exactly like Worms Armageddon's
     // double-tap jumps: Enter,Enter = backward hop, Backspace,Backspace =
@@ -60,6 +63,7 @@ export class InputManager {
         // UI hooks set by the app shell (controls overlay, chat box)
         this.onHelp = null;
         this.onChat = null;
+        this.onPause = null;
 
         // Bind event handlers
         this.handleKeyDown = this.handleKeyDown.bind(this);
@@ -164,7 +168,7 @@ export class InputManager {
     /** Let go of everything without emitting commands (turn handover). */
     resetSimInput() {
         this.held = {};
-        this.simPointer.down = false;
+        this.simPointer = { x: 0, y: 0, down: false };
     }
 
     /**
@@ -174,8 +178,28 @@ export class InputManager {
      * to be the same on every client.
      */
     canAct() {
-        if (this.game.phase === 'countdown') return false;
-        return this.game.net ? true : this.game.isMyTurn();
+        return this.canAim() && !this.deathHoldsInput();
+    }
+
+    /** As canAct, but also while a death holds the clocks: aiming is free. */
+    canAim() {
+        const game = this.game;
+        if (game.phase === 'countdown') return false;
+        return game.net ? true : game.isMyTurn();
+    }
+
+    /**
+     * The clocks stop while a koala self-destructs, so nobody may use that
+     * time to walk or shoot — least of all the koala that is on its way
+     * out. (Swinging on a rope or drilling can't be frozen halfway: those
+     * keep their controls, unless it's their own koala that is dying.)
+     */
+    deathHoldsInput() {
+        const game = this.game;
+        if (!game.deathHoldActive()) return false;
+        if (game.phase !== 'rope' && game.phase !== 'blowtorch') return true;
+        const koala = game.getCurrentKoala();
+        return !koala || koala.isDying || koala.health <= 0;
     }
 
     /**
@@ -196,12 +220,9 @@ export class InputManager {
 
         const game = this.game;
 
-        // Escape: clear a placed homing target so it can be re-placed
+        // Escape / the touch cancel button: same as the right mouse button
         if (action === 'cancel') {
-            const weapon = game.weaponManager.currentWeapon;
-            if (game.phase === 'aiming' && weapon && weapon.requiresTarget && game.homingTarget) {
-                game.clearHomingTarget();
-            }
+            this.onSecondaryDown();
             return;
         }
 
@@ -239,6 +260,7 @@ export class InputManager {
             }
             if (game.phase === 'aiming') {
                 const weapon = game.weaponManager.currentWeapon;
+                if (this.refuseUnusableWeapon()) return;
                 if (weapon && InputManager.INSTANT_FIRE_TYPES.includes(weapon.type)) {
                     // Instant activation for melee, tools and utilities
                     game.fireWeapon(currentKoala.aimAngle, 1.0);
@@ -313,6 +335,7 @@ export class InputManager {
         if (game.phase !== 'aiming') return;
 
         const weapon = game.weaponManager.currentWeapon;
+        if (this.refuseUnusableWeapon()) return;
 
         // Homing missile: the first click places the target marker; once
         // it's set, clicks charge and fire like any other weapon
@@ -356,8 +379,9 @@ export class InputManager {
     }
 
     /**
-     * Would a right-button press do something to the simulation right now?
-     * (Otherwise it belongs to the UI: weapon menu / camera drag.)
+     * Would a right-button press (or cancel) do something to the simulation
+     * right now? (Otherwise it belongs to the UI: weapon menu / camera drag
+     * / pause menu.)
      */
     secondaryAffectsSim() {
         if (!this.canInput()) return false;
@@ -372,6 +396,15 @@ export class InputManager {
         if (!this.canAct()) return;
 
         const game = this.game;
+        if (!game.weaponManager.getWeapon(weaponId)) return;
+
+        // Changing your mind about a charging or locked shot: call it off
+        // first, so the old weapon's power can't be fired through the new one
+        if (game.phase === 'firing' || game.phase === 'armed') {
+            if (weaponId === game.weaponManager.currentWeapon?.id) return;
+            this.cancelCharge();
+        }
+        if (!['aiming', 'retreat', 'blowtorch'].includes(game.phase)) return;
 
         // The second shotgun barrel can't be banked across a weapon switch
         if (game.shotgunShotsRemaining > 0 &&
@@ -386,6 +419,7 @@ export class InputManager {
             game.endBlowtorch();
             return;
         }
+        if (game.phase === 'blowtorch') return;
 
         game.weaponManager.selectWeapon(weaponId);
         game.updateWeaponUI();
@@ -485,10 +519,17 @@ export class InputManager {
                 if (this.canInput()) this.toggleWeaponMenu();
                 continue;
             }
-            if (action === 'cancel' && this.isWeaponMenuOpen) {
-                this.closeWeaponMenu();
+            if (action === 'cancel') {
+                // Esc backs out one step at a time: weapon menu, then a
+                // charging shot or homing marker, then the pause menu
+                if (this.isWeaponMenuOpen) this.closeWeaponMenu();
+                else if (!this.game.isPaused && this.secondaryAffectsSim()) this.dispatch({ t: 'press', a: 'cancel' });
+                else this.onPause?.();
                 continue;
             }
+            // Behind the pause menu nothing reaches the match (a replay's
+            // own pause never gets here: dispatch ignores the viewer)
+            if (this.game.isPaused) continue;
 
             this.dispatch({ t: 'press', a: action });
         }
@@ -555,6 +596,12 @@ export class InputManager {
             this.mouse.down = true;
             // Ignore clicks right after refocusing window
             if (!this.windowFocused) return;
+            // A click beside the open weapon menu only closes it (it used to
+            // swing the bat or start charging as well)
+            if (this.isWeaponMenuOpen) {
+                this.closeWeaponMenu();
+                return;
+            }
             const p = this.screenToWorld(e.clientX, e.clientY);
             this.dispatch({ t: 'pdown', x: p.x, y: p.y });
         } else if (e.button === 2) {
@@ -613,6 +660,8 @@ export class InputManager {
             camera.y = worldY - sy / camera.zoom;
             camera.targetX = camera.x;
             camera.targetY = camera.y;
+            // Show the new view at once, not eased in from the old one
+            this.game.interpolator?.reset();
         }
         this.game.noteManualCamera?.();
         this.updateZoomDisplay();
@@ -639,7 +688,7 @@ export class InputManager {
      * position — that's what lets a replay coalesce pointer moves per frame.
      */
     updateAimFromPointer() {
-        if (!this.canAct()) return;
+        if (!this.canAim()) return;
 
         const koala = this.game.getCurrentKoala();
         if (!koala) return;
@@ -661,6 +710,7 @@ export class InputManager {
     update(dt) {
         if (this.game.options?.headless) return;
         this.updateWeaponMenuDOM();
+        this.refreshMouseWorld();
 
         const canAim = this.game.isMyTurn() &&
             (this.game.phase === 'aiming' || this.game.phase === 'firing' ||
@@ -669,6 +719,17 @@ export class InputManager {
         if (this.game.canvas.style.cursor !== desiredCursor) {
             this.game.canvas.style.cursor = desiredCursor;
         }
+    }
+
+    /**
+     * The camera moves under a resting mouse: keep the cursor's world
+     * position (target cursor) under the actual pointer.
+     */
+    refreshMouseWorld() {
+        if (this.mouse.screenX === undefined) return;
+        const p = this.screenToWorld(this.mouse.screenX, this.mouse.screenY);
+        this.mouse.x = p.x;
+        this.mouse.y = p.y;
     }
 
     /**
@@ -759,7 +820,7 @@ export class InputManager {
 
     toggleWeaponMenu() {
         if (this.game.isReplay) return;
-        if (this.game.phase !== 'aiming' && this.game.phase !== 'retreat') return;
+        if (!InputManager.MENU_PHASES.includes(this.game.phase)) return;
         if (!this.game.isMyTurn()) return;
 
         this.isWeaponMenuOpen = !this.isWeaponMenuOpen;
@@ -783,8 +844,8 @@ export class InputManager {
             this.isWeaponMenuOpen = false;
         }
 
-        const isAimingPhase = this.game.phase === 'aiming' || this.game.phase === 'retreat';
-        const open = this.isWeaponMenuOpen && isAimingPhase && this.game.isMyTurn();
+        const open = this.isWeaponMenuOpen && InputManager.MENU_PHASES.includes(this.game.phase) &&
+            this.game.isMyTurn();
         if (!open) this.isWeaponMenuOpen = false;
         // Called every frame: only touch classList when the state flips
         if (open === this._menuDomOpen) return;
@@ -811,6 +872,27 @@ export class InputManager {
         if (powerBarContainer) {
             powerBarContainer.classList.remove('hidden');
         }
+    }
+
+    /**
+     * Say why the current weapon can't be fired (empty, or still locked by
+     * the scheme) instead of letting the player charge a shot that will
+     * never leave the barrel. Returns true if it can't.
+     */
+    refuseUnusableWeapon() {
+        const game = this.game;
+        const weapon = game.weaponManager.currentWeapon;
+        if (!weapon) return true;
+        const empty = weapon.ammo <= 0 && !game.isFreeContinuation(weapon);
+        const wait = game.weaponDelayRemaining(weapon);
+        if (!empty && wait === 0) return false;
+
+        const koala = game.getCurrentKoala();
+        const why = empty ? `No ${weapon.name} left — pick another weapon!`
+            : `${weapon.name} unlocks in ${wait} round${wait > 1 ? 's' : ''}`;
+        if (koala) game.createFloatingText(koala.x, koala.y - 40, why, '#ff6b6b');
+        game.audioManager.playClick();
+        return true;
     }
 
     /**

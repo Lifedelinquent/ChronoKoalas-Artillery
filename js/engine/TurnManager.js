@@ -1,6 +1,7 @@
 import { EventEmitter } from '../utils/EventEmitter.js';
 import { globalAudioManager } from './AudioManager.js';
 import { log } from '../utils/Logger.js';
+import { DEFAULT_FUSE } from './GameConstants.js';
 
 export class TurnManager extends EventEmitter {
     constructor(game) {
@@ -22,6 +23,10 @@ export class TurnManager extends EventEmitter {
 
         // Grace period after firing
         this.projectileGraceTimer = 0;
+
+        // The retreat already ran this turn (a slow fuse outlasted it), so
+        // the turn ends once that has gone off instead of retreating again
+        this.retreatUsed = false;
 
         // Sudden death: once enough game time has elapsed AND every team has had
         // an equal number of turns (a full round just completed), the gloves come
@@ -50,6 +55,7 @@ export class TurnManager extends EventEmitter {
         this.countdownTimer = 0;
         this.retreatTimer = 0;
         this.projectileGraceTimer = 0;
+        this.retreatUsed = false;
         this.suddenDeathActive = false;
         this.elapsedGameTime = 0;
         this.roundNumber = 1;
@@ -66,8 +72,30 @@ export class TurnManager extends EventEmitter {
         el.textContent = secs;
     }
 
+    /**
+     * The weapon a team starts its turn holding: its last used one, else the
+     * bazooka, else the first weapon it can actually fire. A scheme or
+     * mission may hand out no bazookas at all, and starting on an empty
+     * weapon leaves the player charging shots that never go off.
+     */
+    pickStartingWeapon(team) {
+        const usable = (w) => !!w && w.ammo > 0 && this.game.isWeaponAvailable(w);
+        for (const id of [team.lastSelectedWeapon, 'bazooka']) {
+            if (id && usable(team.weapons[id])) return id;
+        }
+        let tool = null;
+        for (const id in team.weapons) {
+            const weapon = team.weapons[id];
+            if (!usable(weapon)) continue;
+            if (!weapon.utility) return id;
+            if (!tool && weapon.type !== 'surrender') tool = id;
+        }
+        return tool || 'bazooka';
+    }
+
     startTurn() {
         this.phase = 'aiming';
+        this.retreatUsed = false;
         this.turnCounter++;
         this.damageProcessed = false;
         this.game.stats?.onTurnStart();
@@ -118,15 +146,9 @@ export class TurnManager extends EventEmitter {
             // Swap inventory
             this.game.weaponManager.weapons = team.weapons;
 
-            // Select the team's last used weapon, or default to bazooka
-            // (must have ammo AND not still be scheme-delay locked)
-            const lastWeaponId = team.lastSelectedWeapon || 'bazooka';
-            const lastWeapon = team.weapons[lastWeaponId];
-            if (lastWeapon && lastWeapon.ammo > 0 && this.game.isWeaponAvailable(lastWeapon)) {
-                this.game.weaponManager.selectWeapon(lastWeaponId);
-            } else {
-                this.game.weaponManager.selectWeapon('bazooka');
-            }
+            this.game.weaponManager.selectWeapon(this.pickStartingWeapon(team));
+            // Each team keeps its own grenade fuse setting
+            this.game.weaponManager.timer = team.fuse ?? DEFAULT_FUSE;
         }
 
         // Find next alive koala
@@ -134,9 +156,7 @@ export class TurnManager extends EventEmitter {
 
         const koala = this.game.getCurrentKoala();
         if (koala) {
-            // Center camera on current koala
-            this.game.camera.targetX = koala.x - this.game.canvas.width / 2;
-            this.game.camera.targetY = koala.y - this.game.canvas.height / 2;
+            this.game.centerCameraOnTurn(koala);
 
             // Update UI
             this.game.updateTurnIndicator();
@@ -346,6 +366,8 @@ export class TurnManager extends EventEmitter {
             // linger, or a drum whose fuse is burning
             !game.hasBlockingProjectiles() &&
             !game.deathHoldActive() &&
+            // A shot-up crate whose blast hasn't gone off yet
+            !game.delayedActions.some(a => a.holdsTurn) &&
             !game.oilDrums.some(d => d.detonated || d.igniteTimer > 0);
 
         this.settleWaitElapsed = (this.settleWaitElapsed || 0) + 0.25;
@@ -443,6 +465,8 @@ export class TurnManager extends EventEmitter {
         if (this.game.deathHoldActive()) return;
 
         this.retreatTimer -= dt;
+        // Nobody left to retreat (caught by the shot, or drowned running)
+        if (!this.game.getCurrentKoala()?.isAlive) this.retreatTimer = 0;
 
         // Update UI
         const timerEl = this.game.dom.elements.turnTimer;
@@ -456,6 +480,7 @@ export class TurnManager extends EventEmitter {
             // resting landmines/duds don't bounce us back and loop retreat.
             if (this.game.hasBlockingProjectiles()) {
                 this.phase = 'projectile';
+                this.retreatUsed = true;
             } else {
                 this.endTurn();
             }

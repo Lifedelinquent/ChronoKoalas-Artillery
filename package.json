@@ -5,7 +5,7 @@
   "scripts": {
     "start": "npx http-server -c-1 .",
     "test": "npx http-server -c-1 . -o /tests/",
-    "check": "node tools/check-syntax.js",
+    "check": "node tools/check-syntax.js && node tools/update-sw.js --check",
     "sw": "node tools/update-sw.js"
   },
   "dependencies": {},

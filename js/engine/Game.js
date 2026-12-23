@@ -21,6 +21,7 @@ import {
 } from './GameConstants.js';
 import { ReplayRecorder, ReplayPlayer } from '../replay/Replay.js';
 import { InstantReplay } from '../replay/InstantReplay.js';
+import { RenderInterpolator } from './RenderInterpolator.js';
 import { MatchStats } from './MatchStats.js';
 import { log } from '../utils/Logger.js';
 import { SpawnSystem } from './game/SpawnSystem.js';
@@ -105,8 +106,6 @@ export class Game extends EventEmitter {
 
         // Delayed action queue (replaces setTimeout for better performance)
         this.delayedActions = [];
-        this.damagePhaseDelay = 0;
-        this.damagePhaseCallback = null;
 
         // Multi-shot weapon tracking (shotgun)
         this.shotgunShotsRemaining = 0;
@@ -144,6 +143,10 @@ export class Game extends EventEmitter {
             targetX: 0,
             targetY: 0
         };
+
+        // Smooth motion between simulation steps (nothing to draw headless)
+        this.interpolator = options.headless ? null : new RenderInterpolator();
+        this.renderAlpha = 1;
 
         // Animation
         this.lastTime = 0;
@@ -236,6 +239,7 @@ export class Game extends EventEmitter {
         this.aiRandom = this.createSeededRandom((this.gameSeed ^ 0x27D4EB2D) >>> 0);
 
         // Simulation clock: fixed steps taken and seconds simulated
+        this.interpolator?.reset();
         this.frame = 0;
         this.simTime = 0;
 
@@ -253,6 +257,7 @@ export class Game extends EventEmitter {
         this.camera.zoom = 1.1; // 110% to fill screen
         this.camera.userZoom = 1.1;
         this.cameraManualTurn = -1;
+        this.cameraManualFrame = -Infinity;
         this.camera.x = 0;
         this.camera.y = 0;
         this.camera.targetX = 0;
@@ -457,6 +462,23 @@ export class Game extends EventEmitter {
     gameLoop(currentTime = 0) {
         if (this.isGameOver && !this.victoryDance) return;
 
+        // Whatever goes wrong in one frame must not end the match: report
+        // it and try again on the next one
+        try {
+            this.runFrame(currentTime);
+            this.frameErrors = 0;
+        } catch (e) {
+            this.frameErrors = (this.frameErrors || 0) + 1;
+            // (an error that keeps coming back would flood the console)
+            if (this.frameErrors <= 3) console.error('Error in the game loop:', e);
+        }
+        if (this.destroyed) return;
+        this.animationId = requestAnimationFrame((t) => this.gameLoop(t));
+    }
+
+    /** One pass of the main loop: step the world as time allows, then draw. */
+    runFrame(currentTime) {
+
         // On first frame, currentTime is 0 (default) which would cause negative dt
         // Skip update on first frame to let requestAnimationFrame provide real time
         let deltaTime = 0;
@@ -479,8 +501,8 @@ export class Game extends EventEmitter {
         // Game over: only the victory dance animates until the results show
         if (this.victoryDance) {
             this.updateVictoryDance(Math.min(deltaTime, 0.05));
+            this.renderAlpha = 1;
             this.render();
-            this.animationId = requestAnimationFrame((t) => this.gameLoop(t));
             return;
         }
 
@@ -489,7 +511,6 @@ export class Game extends EventEmitter {
         if (this.instantReplay?.isPlaying()) {
             this.fixedAccumulator = 0;
             this.instantReplay.tick(deltaTime);
-            this.animationId = requestAnimationFrame((t) => this.gameLoop(t));
             return;
         }
 
@@ -533,8 +554,6 @@ export class Game extends EventEmitter {
             if (!this.isPaused) this.stepSimulation();
             this.render();
         }
-
-        this.animationId = requestAnimationFrame((t) => this.gameLoop(t));
     }
 
     /**
@@ -545,12 +564,16 @@ export class Game extends EventEmitter {
     stepSimulation() {
         if (this.net) {
             this.fixedAccumulator = this.net.pump(this.fixedAccumulator);
-            return;
+        } else {
+            while (this.fixedAccumulator >= FIXED_DT && !this.simFrozen()) {
+                // Taken off first: a step that throws is skipped, not retried
+                this.fixedAccumulator -= FIXED_DT;
+                this.update(FIXED_DT);
+            }
         }
-        while (this.fixedAccumulator >= FIXED_DT && !this.simFrozen()) {
-            this.update(FIXED_DT);
-            this.fixedAccumulator -= FIXED_DT;
-        }
+        // How far the clock is into the step that comes next: the frame is
+        // drawn that far between the last two steps
+        this.renderAlpha = Math.min(1, this.fixedAccumulator / FIXED_DT);
     }
 
     /**
@@ -628,6 +651,7 @@ export class Game extends EventEmitter {
     update(dt) {
         // Cap delta time to prevent physics issues (also clamp negative values)
         dt = Math.max(0, Math.min(dt, 0.05));
+        this.interpolator?.capture(this);
 
         // Replay playback feeds the recorded input commands for this frame
         // before simulating it (exactly where they happened when recorded).
@@ -834,12 +858,14 @@ export class Game extends EventEmitter {
     }
 
     /**
-     * Schedule a delayed action (replaces setTimeout for game loop integration)
+     * Schedule a delayed action (replaces setTimeout for game loop integration).
+     * `holdsTurn`: the next turn must not start before it has run.
      */
-    scheduleDelayedAction(delay, callback) {
+    scheduleDelayedAction(delay, callback, { holdsTurn = false } = {}) {
         this.delayedActions.push({
             delay: delay / 1000, // Convert ms to seconds
-            callback: callback
+            callback: callback,
+            holdsTurn
         });
     }
 
@@ -850,17 +876,17 @@ export class Game extends EventEmitter {
         // Take due actions out of the list BEFORE running them: a callback may
         // reset the game (replacing the list) or throw, and either must not
         // leave a stale entry behind to run again.
+        // Actions due on the same frame run in the order they were scheduled.
         const list = this.delayedActions;
         let due = null;
-        for (let i = list.length - 1; i >= 0; i--) {
-            const action = list[i];
+        let kept = 0;
+        for (const action of list) {
             action.delay -= dt;
-            if (action.delay <= 0) {
-                (due ||= []).push(action);
-                list.splice(i, 1);
-            }
+            if (action.delay <= 0) (due ||= []).push(action);
+            else list[kept++] = action;
         }
         if (!due) return;
+        list.length = kept;
         for (const action of due) {
             if (this.delayedActions !== list) return; // reset() mid-dispatch
             action.callback();
@@ -1066,7 +1092,8 @@ export class Game extends EventEmitter {
         this.phase = 'gameOver';
 
         // Play end game sound (the winners cheer in their own voice pack)
-        if (winningTeam) {
+        const lost = this.localSideLost(winningTeam);
+        if (winningTeam && !lost) {
             this.audioManager.voicePack = winningTeam.style?.voice;
             this.audioManager.playVictory();
         } else {
@@ -1089,6 +1116,7 @@ export class Game extends EventEmitter {
 
         const result = {
             winner: winnerDisplay,
+            lost,
             stats: this.calculateStats()
         };
 
@@ -1209,7 +1237,12 @@ export class Game extends EventEmitter {
      * Render the game
      */
     render() {
-        this.renderer.render();
+        this.interpolator?.apply(this, this.renderAlpha);
+        try {
+            this.renderer.render();
+        } finally {
+            this.interpolator?.restore();
+        }
     }
 
     /**
@@ -1269,7 +1302,7 @@ export class Game extends EventEmitter {
 
         // Reset weapon manager and input state
         this.weaponManager.reset();
-        this.inputManager.isCharging = false;
+        this.inputManager.resetSimInput();
         this.cleanupTurnInputState();
 
         // start() regenerates terrain (or reloads the custom map), creates
@@ -1299,8 +1332,10 @@ export class Game extends EventEmitter {
         this.stopFallbackTimer();
 
         this.net?.destroy();
+        this.interpolator?.reset();
         this.inputManager.destroy();
         this.instantReplay?.destroy();
+        this.terrain.releaseDisplayCanvas();
         this.clearSuddenDeathBanner?.();
         clearTimeout(this.victoryDanceTimeout);
         this.victoryDance = null;

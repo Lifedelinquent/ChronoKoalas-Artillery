@@ -142,31 +142,6 @@ export class MapManager {
     }
 
     /**
-     * Get a map by index or name
-     * @param {string|number} identifier - The map name or index
-     */
-    static async getMap(identifier) {
-        if (typeof identifier === 'number') {
-            const maps = await this.getAllMaps();
-            return maps[identifier];
-        }
-        // By name: one direct key lookup instead of loading every map
-        try {
-            const db = await this._getDB();
-            return await new Promise((resolve) => {
-                const tx = db.transaction(this.STORE_NAME, 'readonly');
-                const request = tx.objectStore(this.STORE_NAME).get(identifier);
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => resolve(undefined);
-                tx.onabort = () => resolve(undefined);
-            });
-        } catch (e) {
-            console.error('Failed to read map:', e);
-            return undefined;
-        }
-    }
-
-    /**
      * A 240×120 PNG data URL preview of a terrain image (or null).
      */
     static makeThumbnail(terrainUrl, width = 240, height = 120) {

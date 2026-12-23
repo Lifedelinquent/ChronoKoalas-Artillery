@@ -59,7 +59,6 @@ export function defaultStyle() {
     };
 }
 
-/** Clamp an untrusted style (from storage, network or a replay) to known values. */
 let idCounter = 0;
 
 /** A team id that can't collide, even for several made in one millisecond. */
@@ -69,6 +68,7 @@ export function newTeamId() {
         Math.floor(Math.random() * 1296).toString(36);
 }
 
+/** Clamp an untrusted style (from storage, network or a replay) to known values. */
 export function sanitizeStyle(s) {
     const d = defaultStyle();
     if (!s || typeof s !== 'object') return null;
@@ -111,10 +111,6 @@ export function saveTeams(data) {
 export function getActiveStyle() {
     const { teams, active } = loadTeams();
     return teams.find(t => t.id === active) || teams[0];
-}
-
-export function getTeamStyle(id) {
-    return loadTeams().teams.find(t => t.id === id) || null;
 }
 
 export function voiceById(id) {

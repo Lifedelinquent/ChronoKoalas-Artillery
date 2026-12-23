@@ -7,6 +7,7 @@
  */
 
 import { Projectile } from './Projectile.js';
+import { DEFAULT_FUSE } from '../engine/GameConstants.js';
 
 export class WeaponManager {
     constructor(game) {
@@ -19,7 +20,7 @@ export class WeaponManager {
         this.isCharging = false;
 
         // Weapon timer (for grenades, etc.)
-        this.timer = 3;
+        this.timer = DEFAULT_FUSE;
 
         // Current weapon
         this.currentWeapon = null;
@@ -717,6 +718,9 @@ export class WeaponManager {
      */
     setTimer(seconds) {
         this.timer = Math.max(1, Math.min(5, seconds));
+        // Remembered per team (TurnManager.startTurn restores it)
+        const team = this.game?.getCurrentTeam?.();
+        if (team) team.fuse = this.timer;
     }
 
     /**
@@ -821,6 +825,7 @@ export class WeaponManager {
     reset() {
         this.weapons = this.createWeapons();
         this.selectWeapon('bazooka');
+        this.timer = DEFAULT_FUSE;
         this.power = 0;
         this.isCharging = false;
     }

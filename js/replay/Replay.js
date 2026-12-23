@@ -10,9 +10,9 @@
  * the frame they arrived on; playback feeds each command back in right
  * before that frame and the match unfolds exactly as it did.
  *
- * Multiplayer matches are not recorded: remote players' actions arrive as
- * network messages that also patch state directly (explosion sync, turn
- * starts), which a local re-simulation can't reproduce.
+ * Multiplayer matches are not recorded here: their command log belongs to
+ * the LockstepSession, whose host can also repair a drifted client mid-match
+ * (StateSync), and a plain re-run of the commands would miss those repairs.
  */
 
 import { log } from '../utils/Logger.js';
@@ -21,7 +21,9 @@ export const REPLAY_FORMAT = 'koala-replay';
 // 2: December 2026 bug-fix pass changed the simulation (gun gravity, pooled
 // projectiles, physics landings, AI search, ...): version-1 recordings would
 // play out differently, so they're refused instead of shown wrong.
-export const REPLAY_VERSION = 2;
+// 3: input is held while a koala self-destructs, fuses are per team, turns
+// with a slow fuse retreat once, delayed actions run in order.
+export const REPLAY_VERSION = 3;
 
 // Compact command encoding: [frame, code, ...args]
 const ENCODE = {

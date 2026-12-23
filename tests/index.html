@@ -30,13 +30,12 @@
     <script type="module">
         import { TESTS as DETERMINISM_TESTS } from './tests/determinism.test.js';
         import { LOCKSTEP_TESTS } from './tests/lockstep.test.js';
+        import { REGRESSION_TESTS } from './tests/regression.test.js';
 
-        // ?only=lockstep / ?only=determinism runs one suite
+        // ?only=regression / ?only=determinism / ?only=lockstep runs one suite
         const only = new URLSearchParams(location.search).get('only');
-        const TESTS = [
-            ...(only === 'lockstep' ? [] : DETERMINISM_TESTS),
-            ...(only === 'determinism' ? [] : LOCKSTEP_TESTS)
-        ];
+        const SUITES = { regression: REGRESSION_TESTS, determinism: DETERMINISM_TESTS, lockstep: LOCKSTEP_TESTS };
+        const TESTS = SUITES[only] || Object.values(SUITES).flat();
 
         const results = document.getElementById('results');
         const summary = document.getElementById('summary');

@@ -22,6 +22,16 @@ export const Control = {
     },
 
     /**
+     * Did everybody playing on THIS screen lose to `winner`? (Picks the
+     * music and the cheer; hotseat players share a screen with the winner.)
+     */
+    localSideLost(winner) {
+        if (!winner) return false;
+        const mine = this.teams.filter((t, i) => this.net ? this.net.isMyTeam(i) : !t.isCPU);
+        return mine.length > 0 && !mine.some(t => t.alliance === winner.alliance);
+    },
+
+    /**
      * Input source for the current koala: the CPU's virtual pad on a CPU
      * turn, otherwise the InputManager — whose held actions and pointer are
      * fed by the local player, a replay, or (online) the turn owner's

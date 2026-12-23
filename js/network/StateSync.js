@@ -35,7 +35,7 @@ export function captureTurnState(game) {
             tm.roundNumber, tm.lastTeamIndex, n(tm.turnTime),
             n(tm.elapsedGameTime), b(tm.suddenDeathActive),
             n(tm.turnTimer), String(tm.phase || ''), n(tm.retreatTimer),
-            n(tm.projectileGraceTimer)
+            n(tm.projectileGraceTimer), b(tm.retreatUsed)
         ],
         // Active weapon and fuse setting (the driver's next shot uses them)
         weapon: [game.weaponManager.currentWeapon?.id || '', n(game.weaponManager.timer ?? -1)],
@@ -56,6 +56,7 @@ export function captureTurnState(game) {
                 koala: team.currentKoalaIndex || 0,
                 forfeited: b(team.forfeited),
                 weapon: team.lastSelectedWeapon || '',
+                fuse: n(team.fuse ?? -1),
                 buffs: Object.keys(team.buffs || {}).filter(key => team.buffs[key]).sort(),
                 ammo
             };
@@ -111,7 +112,7 @@ export function applyTurnState(game, state) {
     game.simTime = state.simTime;
 
     const [turnCounter, teamIndex, koalaIndex, round, lastTeam, turnTime, elapsed, sudden,
-        turnTimer, phase, retreatTimer, graceTimer] = state.turn;
+        turnTimer, phase, retreatTimer, graceTimer, retreatUsed] = state.turn;
     tm.turnCounter = turnCounter;
     tm.currentTeamIndex = teamIndex;
     tm.currentKoalaIndex = koalaIndex;
@@ -125,6 +126,7 @@ export function applyTurnState(game, state) {
     if (phase) tm.phase = phase;
     tm.retreatTimer = retreatTimer ?? 0;
     tm.projectileGraceTimer = graceTimer ?? 0;
+    tm.retreatUsed = !!retreatUsed;
     // Our own end-of-turn bookkeeping belonged to the timeline we just left,
     // and so do our pending delayed callbacks (a settle-wait chain, fuses):
     // they close over objects this snapshot replaces (drums, crates) and
@@ -175,6 +177,7 @@ export function applyTurnState(game, state) {
         team.currentKoalaIndex = td.koala;
         team.forfeited = !!td.forfeited;
         team.lastSelectedWeapon = td.weapon || team.lastSelectedWeapon;
+        team.fuse = td.fuse > 0 ? td.fuse : undefined;
         team.buffs = {};
         for (const key of td.buffs) team.buffs[key] = true;
         for (const id in td.ammo) {

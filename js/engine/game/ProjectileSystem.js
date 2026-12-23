@@ -102,6 +102,14 @@ export const ProjectileSystem = {
 
                     // Reset shotgun counter when turn ends
                     this.shotgunShotsRemaining = 0;
+
+                    // No (second) retreat for a turn that already had its
+                    // one, or for a koala that didn't survive its own shot
+                    const shooter = this.getCurrentKoala();
+                    if (this.turnManager.retreatUsed || !shooter?.isAlive || shooter.health <= 0) {
+                        this.endTurn();
+                        return;
+                    }
                     log.debug('🏃 Starting retreat');
                     this.startRetreat();
                     return;

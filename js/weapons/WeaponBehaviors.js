@@ -215,16 +215,18 @@ export const WEAPON_BEHAVIORS = {
     // ---------------- Burst guns (handgun / uzi / minigun) ----------------
     gunburst: {
         fire(game, koala, weapon, angle) {
-            game.fireBurstGun(koala, weapon, angle);
             game.stats?.onShot(koala, weapon, null);
+            game.fireBurstGun(koala, weapon, angle);
         }
     },
 
     // ---------------- Melee ----------------
     melee: {
         fire(game, koala, weapon, angle) {
-            game.handleMeleeSwing(koala, weapon, angle);
+            // Counted before it lands: the swing deals its damage right here,
+            // and a hit only counts towards accuracy once a shot is on record
             game.stats?.onShot(koala, weapon, null);
+            game.handleMeleeSwing(koala, weapon, angle);
 
             // No projectile, but the swing still ends the turn phase once the
             // animation is done: the projectile phase hands over to retreat
@@ -236,8 +238,8 @@ export const WEAPON_BEHAVIORS = {
     },
     kamikaze: {
         fire(game, koala, weapon, angle) {
-            game.startKamikaze(koala, weapon, angle);
             game.stats?.onShot(koala, weapon, null);
+            game.startKamikaze(koala, weapon, angle);
         }
     },
 

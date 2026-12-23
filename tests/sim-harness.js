@@ -61,11 +61,11 @@ export function snapshotNumbers(game) {
     return out;
 }
 
-/** Cheap terrain fingerprint: every 7th collision-mask alpha byte. */
+/** Cheap terrain fingerprint: every 7th collision-mask pixel. */
 export function terrainHash(game) {
-    const data = game.terrain.imageData.data;
+    const data = game.terrain.mask;
     let h = 0x811C9DC5;
-    for (let i = 3; i < data.length; i += 4 * 7) {
+    for (let i = 0; i < data.length; i += 7) {
         h ^= data[i];
         h = Math.imul(h, 0x01000193) >>> 0;
     }

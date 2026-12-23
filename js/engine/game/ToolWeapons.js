@@ -231,10 +231,12 @@ export const ToolWeapons = {
      */
     executeTeleport(koala, targetX, targetY) {
         // Validate the target location
-        const validation = this.terrain.isValidTeleportTarget(targetX);
+        const validation = this.terrain.isValidTeleportTarget(targetX, this.waterLevel);
 
         if (!validation.valid) {
             log.debug(`Cannot teleport: ${validation.reason}`);
+            this.createFloatingText(koala.x, koala.y - 40,
+                validation.reason === 'water' ? "Can't teleport into the water!" : "Can't teleport there!", '#ff6b6b');
             // No ammo is spent on an invalid target
             return false;
         }
@@ -244,7 +246,9 @@ export const ToolWeapons = {
         // below it). Pick the surface NEAREST to the crosshair Y so the koala
         // lands on the level the player aimed at, instead of always snapping to
         // the topmost surface and sliding down to a lower one.
-        const surfaces = this.terrain.getVisualGroundY(targetX);
+        // Levels the water has already swallowed don't count.
+        const surfaces = this.terrain.getVisualGroundY(targetX)
+            .filter(s => s < this.waterLevel);
         let groundY = validation.groundY;
         if (surfaces.length > 0) {
             groundY = surfaces.reduce(

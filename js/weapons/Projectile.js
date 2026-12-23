@@ -168,32 +168,4 @@ export class Projectile {
 
         return false;
     }
-
-    /**
-     * Handle bounce off terrain
-     */
-    bounce(normalX, normalY) {
-        if (!this.bounces) return false;
-        if (this.bounceCount >= this.maxBounces) return false;
-
-        // Reflect velocity (only when moving INTO the surface)
-        const dot = this.vx * normalX + this.vy * normalY;
-        if (dot >= 0) return true;
-        this.vx = (this.vx - 2 * dot * normalX) * this.bounciness;
-        this.vy = (this.vy - 2 * dot * normalY) * this.bounciness;
-
-        this.bounceCount++;
-
-        // Stop if moving too slowly
-        const speed = Math.hypot(this.vx, this.vy);
-        return speed > 20;
-    }
-
-    /**
-     * Check if projectile hit a koala
-     */
-    checkKoalaHit(koala) {
-        const dist = Math.hypot(this.x - koala.x, this.y - koala.y);
-        return dist < this.radius + 15; // Koala radius ~15
-    }
 }

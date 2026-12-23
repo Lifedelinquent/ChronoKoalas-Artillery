@@ -90,17 +90,6 @@ export const HUD = {
         }
     },
 
-    updateTimerDisplay() {
-        const el = this.dom.elements.turnTimer;
-        if (!el) return;
-        // Only touch the DOM when the shown second (or its colour) changes
-        const secs = Math.ceil(this.turnTimer);
-        if (secs === this._shownTimerSecs) return;
-        this._shownTimerSecs = secs;
-        el.textContent = secs;
-        el.style.color = this.turnTimer < 10 ? '#e74c3c' : '#f1c40f';
-    },
-
     updateWindDisplay() {
         const fill = this.dom.elements.windFill;
         const value = this.dom.elements.windValue;

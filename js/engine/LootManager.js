@@ -196,7 +196,7 @@ export class LootManager {
             if (blastWeapon) {
                 this.game.handleProjectileImpact({ x: cx, y: cy, weapon: blastWeapon, shooter: null });
             }
-        });
+        }, { holdsTurn: true });
     }
 
     /**

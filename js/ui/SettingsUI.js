@@ -13,7 +13,7 @@ import {
 import { escapeHtml } from '../utils/Sanitize.js';
 
 const TOGGLES = [
-    { id: 'autoCamera', label: 'Auto camera', desc: 'Zoom out to keep long shots and multi-blasts in view' },
+    { id: 'autoCamera', label: 'Auto camera', desc: 'Follow the walking koala, and zoom out to keep long shots and multi-blasts in view' },
     { id: 'instantReplay', label: 'Instant replay', desc: 'Replay the shot after a turn that kills a koala (single player & hotseat)' },
     { id: 'screenShake', label: 'Screen shake', desc: 'Shake the camera on explosions' }
 ];
@@ -52,6 +52,10 @@ export class SettingsUI {
     close() {
         this.stopCapture();
         this.modal.classList.add('hidden');
+    }
+
+    isOpen() {
+        return !this.modal.classList.contains('hidden');
     }
 
     render() {
@@ -214,7 +218,9 @@ export class SettingsUI {
  * help action (H / F1) or the ? button in the HUD.
  */
 export class ControlsOverlay {
-    constructor() {
+    /** @param {Function} onToggle - called with true / false on open / close */
+    constructor({ onToggle } = {}) {
+        this.onToggle = onToggle;
         this.root = document.getElementById('controls-overlay');
         this.root?.addEventListener('click', () => this.hide());
     }
@@ -231,7 +237,7 @@ export class ControlsOverlay {
             ['Walk', `${bindingLabel('left')} · ${bindingLabel('right')}`],
             ['Aim', `Mouse, or ${bindingLabel('aimUp')} · ${bindingLabel('aimDown')}`],
             ['Fire', `Hold ${bindingLabel('fire')} or left mouse to charge, release to lock, press again to shoot`],
-            ['Cancel shot', 'Right mouse while charging or locked'],
+            ['Cancel shot', `${bindingLabel('cancel')} or right mouse while charging or locked`],
             ['Jump', `${bindingLabel('jump')} (twice quickly = back hop)`],
             ['High jump', `${bindingLabel('highJump')} (twice quickly = backflip)`],
             ['Weapons', `${bindingLabel('weaponMenu')} or right-click`],
@@ -239,6 +245,7 @@ export class ControlsOverlay {
             ['Ninja rope', `${bindingLabel('left')}/${bindingLabel('right')} swing · ${bindingLabel('aimUp')}/${bindingLabel('aimDown')} climb · ${bindingLabel('jump')} let go · ${bindingLabel('fire')} re-fire`],
             ['Targeted weapons', 'Click the map (air strike, teleport, girder, homing marker)'],
             ['Camera', 'Right-drag to pan · wheel to zoom'],
+            ['Pause menu', `${bindingLabel('cancel')} or the ⏸ button`],
             ['This help', bindingLabel('help')]
         ];
         const list = rows.map(([k, v]) =>
@@ -247,9 +254,16 @@ export class ControlsOverlay {
             <h2>🎮 Controls</h2>${list}
             <p class="controls-foot">Change keys in Settings · click anywhere to close</p></div>`;
         this.root.classList.remove('hidden');
+        this.onToggle?.(true);
     }
 
     hide() {
-        this.root?.classList.add('hidden');
+        if (!this.isOpen()) return;
+        this.root.classList.add('hidden');
+        this.onToggle?.(false);
+    }
+
+    isOpen() {
+        return !!this.root && !this.root.classList.contains('hidden');
     }
 }

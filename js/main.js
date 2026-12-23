@@ -18,6 +18,8 @@ import { SettingsUI, ControlsOverlay } from './ui/SettingsUI.js';
 import { TeamEditor } from './ui/TeamEditor.js';
 import { TouchControls, wantsTouchControls } from './ui/TouchControls.js';
 import { ChatUI } from './ui/ChatUI.js';
+import { PauseMenu } from './ui/PauseMenu.js';
+import { defaultScheme } from './utils/GameScheme.js';
 import { buildTutorial, TutorialDirector } from './singleplayer/Tutorial.js';
 import { getActiveStyle, loadTeams } from './utils/TeamStyles.js';
 import { getSettings, saveSettings } from './utils/Settings.js';
@@ -40,6 +42,7 @@ let teamEditor = null;
 let touchControls = null;
 let chatUI = null;
 let tutorialDirector = null;
+let pauseMenu = null;
 
 // The replay of the match that just ended (or is being watched)
 let lastReplay = null;
@@ -71,9 +74,6 @@ async function init() {
     // Teams, replays, settings, controls, touch, chat
     setupExtraUI();
 
-    // Process logo to remove checkerboard background
-    processLogo();
-
     // Installable / offline single player (PWA)
     registerServiceWorker();
 
@@ -87,10 +87,16 @@ async function init() {
 function setupExtraUI() {
     replayUI = new ReplayUI({ onWatch: startReplay });
     settingsUI = new SettingsUI();
-    controlsOverlay = new ControlsOverlay();
+    controlsOverlay = new ControlsOverlay({ onToggle: pauseForHelp });
     teamEditor = new TeamEditor();
     touchControls = new TouchControls({ onHelp: () => controlsOverlay.toggle() });
     chatUI = new ChatUI(networkManager);
+    pauseMenu = new PauseMenu({
+        restart: restartLocalMatch,
+        settings: () => settingsUI.open(),
+        controls: () => controlsOverlay.show(),
+        leave: leaveMatch
+    });
 
     networkManager.localStyle = getActiveStyle();
 
@@ -126,98 +132,6 @@ function registerServiceWorker() {
         return;
     }
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service worker registration failed:', e));
-}
-
-/**
- * Process the logo to remove fake checkerboard background
- */
-function processLogo() {
-    const img = document.querySelector('.game-logo');
-    if (!img) return;
-
-    // We need to wait for the image to load
-    if (img.complete) {
-        cleanImage(img);
-    } else {
-        img.onload = () => cleanImage(img);
-    }
-}
-
-/**
- * Clean checkerboard background from image
- */
-function cleanImage(img) {
-    // Prevent double processing; a broken/unloaded image has no pixels
-    if (img.dataset.processed || !img.naturalWidth || !img.naturalHeight) return;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
-    const ctx = canvas.getContext('2d');
-
-    ctx.drawImage(img, 0, 0);
-
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const data = imageData.data;
-
-    // Sample checkerboard colors
-    // Top-left pixel
-    const bg1 = { r: data[0], g: data[1], b: data[2] };
-
-    // Pixel offset by a bit (likely the other square of checkerboard)
-    // Try diagonal offset of 20px
-    const idx2 = (20 * canvas.width + 20) * 4;
-    const bg2 = { r: data[idx2], g: data[idx2 + 1], b: data[idx2 + 2] };
-
-    const tolerance = 60; // Generous tolerance
-
-    // Helper: color match
-    const matches = (r, g, b, bg) => {
-        return Math.abs(r - bg.r) < tolerance &&
-            Math.abs(g - bg.g) < tolerance &&
-            Math.abs(b - bg.b) < tolerance;
-    };
-
-    // Flood fill from corners
-    const w = canvas.width;
-    const h = canvas.height;
-    const visited = new Uint8Array(w * h);
-    const queue = [];
-
-    // Mark on push, so each pixel enters the queue once (not up to 4x)
-    const add = (x, y) => {
-        if (x < 0 || x >= w || y < 0 || y >= h) return;
-        const idx = y * w + x;
-        if (visited[idx]) return;
-        visited[idx] = 1;
-        queue.push(idx);
-    };
-
-    // Start from all 4 corners
-    add(0, 0); add(w - 1, 0); add(0, h - 1); add(w - 1, h - 1);
-
-    while (queue.length > 0) {
-        const idx = queue.pop();
-
-        const i = idx * 4;
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-
-        // If this pixel matches EITHER of the checkerboard colors
-        if (matches(r, g, b, bg1) || matches(r, g, b, bg2)) {
-            data[i + 3] = 0; // Erase
-
-            // Expand
-            const x = idx % w;
-            const y = Math.floor(idx / w);
-            add(x + 1, y); add(x - 1, y); add(x, y + 1); add(x, y - 1);
-        }
-    }
-
-    ctx.putImageData(imageData, 0, 0);
-    img.src = canvas.toDataURL();
-    img.dataset.processed = "true";
 }
 
 /**
@@ -611,7 +525,7 @@ function setupMenuHandlers() {
     const btnChangeMap = document.getElementById('btn-change-map');
     if (btnChangeMap) {
         btnChangeMap.addEventListener('click', async () => {
-            const maps = await MapManager.getAllMaps();
+            const maps = []; // filled by the picker (each map carries its whole picture)
             menuManager.showMapSelection(maps, (mapId, scheme) => {
                 let map = null;
                 let name = 'Random Map';
@@ -639,13 +553,7 @@ function setupMenuHandlers() {
             // "Watch again"
             if (lastReplay) startReplay(lastReplay);
         } else if (game.isPractice) {
-            // Local rematch - reset in place (records a fresh replay)
-            game.reset();
-            // The tutorial coach was retired at game over: bring it back
-            if (spContext?.mode === 'tutorial' && !tutorialDirector) {
-                tutorialDirector = new TutorialDirector(game, { touch: wantsTouchControls() });
-            }
-            menuManager.showScreen('game-screen');
+            restartLocalMatch();
         } else if (networkManager.isHost) {
             // Online rematch goes through the host so every client starts
             // the same new match. Nobody left to play with? Back to the lobby.
@@ -673,16 +581,7 @@ function setupMenuHandlers() {
 
 
     // Main menu
-    btnMainMenu.addEventListener('click', () => {
-        if (game) {
-            game.destroy();
-            game = null;
-        }
-        afterGameTeardown();
-        networkManager.disconnect();
-        chatUI.clear();
-        menuManager.showMenu();
-    });
+    btnMainMenu.addEventListener('click', leaveMatch);
 
     // Map Editor Button
     const btnEditor = document.getElementById('btn-editor');
@@ -742,6 +641,44 @@ function setupMenuHandlers() {
         menuManager.updateLobbyMapName(name);
     });
 
+}
+
+/** Leave the match (or its results screen) for the main menu. */
+function leaveMatch() {
+    if (game) {
+        game.destroy();
+        game = null;
+    }
+    afterGameTeardown();
+    networkManager.disconnect();
+    chatUI.clear();
+    menuManager.showMenu();
+}
+
+/** Local match, same setup from the top: reset in place (records a fresh replay). */
+function restartLocalMatch() {
+    if (!game || !game.isPractice) return;
+    tutorialDirector?.destroy();
+    tutorialDirector = null;
+    game.reset();
+    if (spContext?.mode === 'tutorial') {
+        tutorialDirector = new TutorialDirector(game, { touch: wantsTouchControls() });
+    }
+    menuManager.showScreen('game-screen');
+}
+
+/** Esc with nothing left to cancel: close whatever is on top, else pause. */
+function onPauseKey() {
+    if (settingsUI.isOpen()) settingsUI.close();
+    else if (controlsOverlay.isOpen()) controlsOverlay.hide();
+    else pauseMenu.toggle();
+}
+
+/** Reading the help card must not cost turn time in a local match. */
+function pauseForHelp(open) {
+    if (!game || game.net || game.isReplay || game.isGameOver || pauseMenu.isOpen()) return;
+    if (open) game.inputManager.releaseAllHeld();
+    game.isPaused = open;
 }
 
 /**
@@ -899,6 +836,8 @@ function startGame(isPractice = false, networkState = null, customMap = null, sc
     // Per-game UI hooks
     const currentGame = game;
     game.inputManager.onHelp = () => controlsOverlay.toggle();
+    game.inputManager.onPause = onPauseKey;
+    pauseMenu.attach(game);
     const multiplayer = !isPractice;
     game.inputManager.onChat = multiplayer ? () => chatUI.openGameInput() : null;
     document.getElementById('game-chat')?.classList.toggle('hidden', !multiplayer);
@@ -924,6 +863,7 @@ function startGame(isPractice = false, networkState = null, customMap = null, sc
         if (game !== currentGame) return;
         tutorialDirector?.destroy();
         tutorialDirector = null;
+        pauseMenu.close();
         menuManager.showGameOver(result);
         showSinglePlayerResult(result);
         handleReplayOnGameOver(currentGame, result);
@@ -933,14 +873,15 @@ function startGame(isPractice = false, networkState = null, customMap = null, sc
     return started;
 }
 
-/** Tear down per-game UI (tutorial coach, replay bar, touch controls). */
 // Host: slot -> forfeit timeout for a dropped player. Everyone: slots that
 // are currently disconnected mid-match. Both belong to ONE match and are
 // cleared whenever a match is torn down.
 const forfeitTimers = new Map();
 const droppedSlots = new Set();
 
+/** Tear down per-game UI (tutorial coach, replay bar, touch controls). */
 function afterGameTeardown() {
+    pauseMenu?.detach();
     for (const id of forfeitTimers.values()) clearTimeout(id);
     forfeitTimers.clear();
     droppedSlots.clear();
@@ -1252,7 +1193,7 @@ function setupSinglePlayerMenu() {
             const bundle = SP.buildQuickGame(difficulty, enemyCount, getActiveStyle());
 
             close();
-            const maps = await MapManager.getAllMaps();
+            const maps = []; // filled by the picker (each map carries its whole picture)
             menuManager.showMapSelection(maps, (mapId, scheme) => {
                 const customMap = mapId !== 'default' ? maps[mapId] : null;
                 startBundle(bundle, customMap, scheme, `Quick Game vs CPU ${difficulty}`);
@@ -1285,7 +1226,7 @@ function setupSinglePlayerMenu() {
             const pick = (id) => teams.find(t => t.id === document.getElementById(id).value) || null;
             const teamStyles = [pick('hs-p1'), pick('hs-p2')];
             close();
-            const maps = await MapManager.getAllMaps();
+            const maps = []; // filled by the picker (each map carries its whole picture)
             menuManager.showMapSelection(maps, (mapId, scheme) => {
                 const customMap = mapId !== 'default' ? maps[mapId] : null;
                 spContext = null;
@@ -1457,9 +1398,6 @@ function testPlayMap() {
     // Export current map data
     const mapData = mapEditor.exportMap('Test Map');
 
-    // Store the custom map data globally for the game to use
-    window.customMapData = mapData;
-
     // Close editor (but don't destroy mapEditor so we can return to it)
     const editorScreen = document.getElementById('editor-screen');
     if (editorScreen) {
@@ -1481,7 +1419,8 @@ function testPlayMap() {
  * Start a game with a custom map from the editor
  */
 function startGameWithCustomMap(mapData) {
-    startGame(true, null, mapData);
+    // Default rules, not whatever scheme an earlier match left selected
+    startGame(true, null, mapData, defaultScheme());
 }
 
 /**

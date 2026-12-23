@@ -2,7 +2,8 @@
  * CameraSystem - Camera following, framing and centering.
  *
  * Priority each frame: death-cam (a koala self-destructing, then a beat on
- * the blast) > action framing > the followed projectile.
+ * the blast) > action framing > the followed projectile > the active koala
+ * while it is on the move.
  *
  * Action framing (Settings → auto camera): while shots are in the air, the
  * camera frames EVERYTHING that's moving — every live projectile and any
@@ -10,7 +11,8 @@
  * cluster bomb, an air strike or a cross-map bazooka stays fully in view,
  * leading a lone fast projectile a little so it doesn't race off-screen.
  * When the action ends it eases back to the player's own zoom. Panning or
- * zooming by hand hands the camera to the player until the next turn.
+ * zooming by hand hands the camera to the player until the next turn (or,
+ * for following the walking koala, until shortly after they let go).
  *
  * Purely cosmetic: the camera never feeds back into the simulation.
  *
@@ -23,6 +25,11 @@ import { getSettings } from '../../utils/Settings.js';
 const MIN_AUTO_ZOOM = 0.5;
 const FRAME_MARGIN = 140;   // world px kept around the framed action
 const ZOOM_EASE = 2.5;      // per second
+// The active koala may wander this far from the middle of the view (as a
+// fraction of it) before the camera moves along
+const FOLLOW_BOX_X = 0.12;
+const FOLLOW_BOX_Y = 0.18;
+const PAN_GRACE_FRAMES = 45; // hand-panning wins over following for this long
 
 export const CameraSystem = {
     /**
@@ -42,6 +49,7 @@ export const CameraSystem = {
      */
     noteManualCamera() {
         this.cameraManualTurn = this.turnManager.turnCounter;
+        this.cameraManualFrame = this.frame;
         this.camera.userZoom = this.camera.zoom;
     },
 
@@ -75,6 +83,41 @@ export const CameraSystem = {
         }
         if (count === 0) return null;
         return { minX, minY, maxX, maxY, count };
+    },
+
+    /** New turn: bring the active koala to the middle of the view. */
+    centerCameraOnTurn(koala) {
+        // Auto camera eases back to the player's own zoom as the turn
+        // starts, so frame for that rather than for the zoom right now
+        const zoom = getSettings().autoCamera !== false
+            ? (this.camera.userZoom ?? this.camera.zoom) : this.camera.zoom;
+        this.centerCameraOn(koala.x, koala.y, zoom);
+    },
+
+    /**
+     * Keep the active koala in view while it walks, jumps or falls. Only
+     * movement counts: a player who panned away to look around keeps their
+     * view until the koala sets off.
+     */
+    followActiveKoala(zoom) {
+        const koala = this.getCurrentKoala();
+        const seen = this._followed || (this._followed = { koala: null, x: 0, y: 0 });
+        const moved = !!koala && seen.koala === koala &&
+            (Math.abs(koala.x - seen.x) > 0.1 || Math.abs(koala.y - seen.y) > 0.1);
+        seen.koala = koala;
+        if (!koala) return;
+        seen.x = koala.x;
+        seen.y = koala.y;
+
+        if (!moved || !koala.isAlive || getSettings().autoCamera === false) return;
+        if (this.frame - (this.cameraManualFrame ?? -Infinity) < PAN_GRACE_FRAMES) return;
+
+        const camera = this.camera;
+        const halfW = this.canvas.width / (2 * zoom), halfH = this.canvas.height / (2 * zoom);
+        const boxX = halfW * 2 * FOLLOW_BOX_X, boxY = halfH * 2 * FOLLOW_BOX_Y;
+        const cx = Math.max(koala.x - boxX, Math.min(koala.x + boxX, camera.targetX + halfW));
+        const cy = Math.max(koala.y - boxY, Math.min(koala.y + boxY, camera.targetY + halfH));
+        this.centerCameraOn(cx, cy, zoom);
     },
 
     /**
@@ -126,8 +169,9 @@ export const CameraSystem = {
             this.centerCameraOn(cx, cy, targetZoom);
         } else if (this.followingProjectile && !this.followingProjectile.destroyed) {
             this.centerCameraOn(this.followingProjectile.x, this.followingProjectile.y);
-        } else if (this.followingProjectile) {
+        } else {
             this.followingProjectile = null;
+            this.followActiveKoala(targetZoom);
         }
 
         // Ease the zoom, keeping the view centred while it changes

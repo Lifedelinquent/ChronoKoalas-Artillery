@@ -59,7 +59,7 @@ body {
 
 /* Menu Screen */
 #menu-screen {
-    background: url('../assets/title_bg.png') no-repeat center center fixed;
+    background: url('../assets/title_bg.webp') no-repeat center center fixed;
     background-size: cover;
     display: flex;
     justify-content: center;

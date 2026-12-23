@@ -4,6 +4,9 @@
  * Game re-exposes the gameplay ones as statics (Game.DAMAGE_RADIUS_SCALE...).
  */
 
+// Fuse (seconds) a team's grenades start the match with
+export const DEFAULT_FUSE = 3;
+
 // Phases during which the active player is in control of their koala. If that
 // koala dies during one of these (e.g. drowns), the turn is handed over.
 export const LIVE_TURN_PHASES = ['aiming', 'armed', 'firing', 'blowtorch', 'drill', 'rope'];

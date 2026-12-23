@@ -7,6 +7,9 @@ import { imageHasAir, deriveTerrainFromOpaqueImage } from '../utils/TerrainMask.
 import { log } from '../utils/Logger.js';
 import { FNV_OFFSET, hashInt, hashNumber } from '../utils/Hash.js';
 
+// More pending edits than this and the whole picture is copied instead
+const MAX_DIRTY_RECTS = 48;
+
 export class Terrain {
     // A crater's hole is this fraction of its (enlarged) blast radius; the
     // band outside it survives as the charred rim
@@ -27,12 +30,20 @@ export class Terrain {
         // collision mask is read back from this canvas after generation, and
         // only the CPU rasteriser gives the same anti-aliased edges on every
         // machine (GPU backing can differ per GPU/driver, and a different
-        // mask on two clients is a desync before the first shot). The
-        // renderer only blits the visible part of it each frame.
+        // mask on two clients is a desync before the first shot). It is not
+        // drawn directly: see getDisplayCanvas.
         this.canvas = document.createElement('canvas');
         this.canvas.width = width;
         this.canvas.height = height;
         this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+
+        // What the renderer blits: a GPU-side copy, patched where edits land
+        this.displayCanvas = null;
+        this.dirtyAll = true;
+        this.dirtyRects = [];
+
+        // Collision mask, one byte per pixel (255 = solid, 0 = air)
+        this.mask = null;
 
         // Terrain colors (legacy defaults; generated maps use this.theme)
         this.grassColor = '#4a7c23';
@@ -640,9 +651,9 @@ export class Terrain {
         // it fall back to reading the canvas pixels.
         let data, stride, offset;
         if (this._maskValid) {
-            data = this.imageData.data;
-            stride = this.width * 4;
-            offset = x * 4 + 3;
+            data = this.mask;
+            stride = this.width;
+            offset = x;
         } else if (this._genAlpha) {
             // Generation: an alpha snapshot kept current as objects are
             // painted (instead of a GPU readback per column scanned)
@@ -1040,17 +1051,16 @@ export class Terrain {
      * Returns Y coordinate of the highest terrain pixel, or 0 if map is empty.
      */
     getMapTopBoundary() {
-        if (!this.imageData) return 0;
+        if (!this.mask) return 0;
 
-        const data = this.imageData.data;
+        const data = this.mask;
         const width = this.width;
         const height = this.height;
 
         // Sample columns across the map to find highest terrain
         for (let y = 0; y < height; y++) {
             for (let x = 0; x < width; x += 10) { // Sample every 10 pixels for speed
-                const idx = (y * width + x) * 4;
-                if (data[idx + 3] > 128) {
+                if (data[y * width + x] !== 0) {
                     // Found terrain at this Y level
                     return y;
                 }
@@ -1069,9 +1079,9 @@ export class Terrain {
      * @returns {number} Y coordinate of the sky position above the ground
      */
     getSkyAboveGround(x, groundY) {
-        if (!this.imageData) return Math.max(50, groundY - 100);
+        if (!this.mask) return Math.max(50, groundY - 100);
 
-        const data = this.imageData.data;
+        const data = this.mask;
         const width = this.width;
         const minY = 5; // Never start above Y=5
 
@@ -1081,10 +1091,10 @@ export class Terrain {
         let skyY = Math.max(minY, groundY - 100); // Default to a reasonable drop height
         const top = Math.max(minY, groundY - 100);
         const col = Math.floor(x);
-        if (data[((groundY - 1) * width + col) * 4 + 3] <= 128) {
+        if (!data[(groundY - 1) * width + col]) {
             skyY = groundY - 1;
             for (let y = groundY - 2; y >= top; y--) {
-                if (data[(y * width + col) * 4 + 3] > 128) break; // ceiling
+                if (data[y * width + col]) break; // ceiling
                 skyY = y;
             }
         }
@@ -1092,13 +1102,10 @@ export class Terrain {
         // IMPORTANT: Verify the found position is actually in open air
         // If ground is detected at skyY, scan DOWNWARD until we find free space
         let finalY = Math.max(minY, skyY);
-        const checkIdx = (finalY * width + Math.floor(x)) * 4;
-
-        if (data[checkIdx + 3] > 128) {
+        if (data[finalY * width + col]) {
             // We're inside ground! Scan downward to find open air
             for (let y = finalY; y < groundY - 30; y++) {
-                const idx = (y * width + Math.floor(x)) * 4;
-                if (data[idx + 3] <= 128) {
+                if (!data[y * width + col]) {
                     // Found air below the obstruction
                     finalY = y;
                     break;
@@ -1114,9 +1121,10 @@ export class Terrain {
      * Check if a given X coordinate is a valid teleport destination.
      * Valid = within map bounds, has ground below, not in water.
      * @param {number} x - X coordinate to check
+     * @param {number} waterLevel - Current water surface (it rises in sudden death)
      * @returns {Object} { valid: boolean, groundY: number, reason: string }
      */
-    isValidTeleportTarget(x) {
+    isValidTeleportTarget(x, waterLevel = this.height - 60) {
         // Check X bounds (leave margin at edges)
         if (x < 50 || x > this.width - 50) {
             return { valid: false, groundY: this.height, reason: 'outside_bounds' };
@@ -1125,7 +1133,6 @@ export class Terrain {
         const groundY = this.getGroundY(x);
 
         // Check if ground is in water zone
-        const waterLevel = this.height - 60;
         if (groundY >= waterLevel) {
             return { valid: false, groundY: groundY, reason: 'water' };
         }
@@ -1188,7 +1195,7 @@ export class Terrain {
     updateCollisionMask(region = null) {
         this._spawnScanKey = null;
         this._genAlpha = null; // generation snapshot is superseded by the mask
-        if (region && this.imageData) {
+        if (region && this.mask) {
             // Only update the specified region (read straight from the
             // visual canvas — no separate mask canvas)
             const x = Math.max(0, Math.floor(region.x));
@@ -1200,26 +1207,24 @@ export class Terrain {
 
             const data = this.ctx.getImageData(x, y, w, h).data;
 
-            // Update the main imageData cache for this region
-            // We need to copy the region data back into our full imageData
-            const fullData = this.imageData.data;
             for (let ry = 0; ry < h; ry++) {
-                for (let rx = 0; rx < w; rx++) {
-                    const srcIdx = (ry * w + rx) * 4;
-                    const dstIdx = ((y + ry) * this.width + (x + rx)) * 4;
-                    fullData[dstIdx + 3] = data[srcIdx + 3] < 128 ? 0 : 255;
+                let src = ry * w * 4 + 3;
+                let dst = (y + ry) * this.width + x;
+                for (let rx = 0; rx < w; rx++, src += 4) {
+                    this.mask[dst++] = data[src] < 128 ? 0 : 255;
                 }
             }
+            this.markDirty(x, y, w, h);
         } else {
             // FULL UPDATE (load / generation): one readback of the visual
             // canvas, binarised into the collision mask
-            this.imageData = this.ctx.getImageData(0, 0, this.width, this.height);
-            const data = this.imageData.data;
-
-            for (let i = 3; i < data.length; i += 4) {
-                data[i] = data[i] < 128 ? 0 : 255;
+            const data = this.ctx.getImageData(0, 0, this.width, this.height).data;
+            const mask = this.mask || (this.mask = new Uint8Array(this.width * this.height));
+            for (let i = 0, src = 3; i < mask.length; i++, src += 4) {
+                mask[i] = data[src] < 128 ? 0 : 255;
             }
             this.rehashMask();
+            this.dirtyAll = true;
         }
     }
 
@@ -1228,12 +1233,12 @@ export class Terrain {
      * restart the edit hash from there.
      */
     rehashMask() {
-        const data = this.imageData.data;
+        const data = this.mask;
         let h = FNV_OFFSET;
         // Hash solid/air run lengths rather than 2.9M single pixels
         let run = 0, solid = false;
-        for (let i = 3; i < data.length; i += 4) {
-            const s = data[i] > 128;
+        for (let i = 0; i < data.length; i++) {
+            const s = data[i] !== 0;
             if (s === solid) { run++; continue; }
             h = hashInt(h, run);
             run = 1;
@@ -1265,7 +1270,7 @@ export class Terrain {
      */
     carveMaskCircle(cx, cy, r) {
         if (!(r > 0)) return;
-        const data = this.imageData.data;
+        const data = this.mask;
         const W = this.width, H = this.height;
         const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(W - 1, Math.ceil(cx + r));
         const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(H - 1, Math.ceil(cy + r));
@@ -1273,8 +1278,8 @@ export class Terrain {
         for (let y = y0; y <= y1; y++) {
             const dy = y + 0.5 - cy;
             const dy2 = dy * dy;
-            let idx = (y * W + x0) * 4 + 3;
-            for (let x = x0; x <= x1; x++, idx += 4) {
+            let idx = y * W + x0;
+            for (let x = x0; x <= x1; x++, idx++) {
                 const dx = x + 0.5 - cx;
                 if (dx * dx + dy2 < r2) data[idx] = 0;
             }
@@ -1283,14 +1288,11 @@ export class Terrain {
 
     /** Mark a whole-pixel rectangle solid in the mask. */
     fillMaskRect(x, y, w, h) {
-        const data = this.imageData.data;
         const W = this.width, H = this.height;
         const x0 = Math.max(0, x), x1 = Math.min(W, x + w);
         const y0 = Math.max(0, y), y1 = Math.min(H, y + h);
-        for (let py = y0; py < y1; py++) {
-            let idx = (py * W + x0) * 4 + 3;
-            for (let px = x0; px < x1; px++, idx += 4) data[idx] = 255;
-        }
+        if (x1 <= x0) return;
+        for (let py = y0; py < y1; py++) this.mask.fill(255, py * W + x0, py * W + x1);
     }
 
     /**
@@ -1299,11 +1301,11 @@ export class Terrain {
      * ship to a client whose mask has drifted from the host's.
      */
     encodeMask() {
-        const data = this.imageData.data;
+        const data = this.mask;
         const runs = [];
         let run = 0, solid = false;
-        for (let i = 3; i < data.length; i += 4) {
-            const s = data[i] > 128;
+        for (let i = 0; i < data.length; i++) {
+            const s = data[i] !== 0;
             if (s === solid) { run++; continue; }
             runs.push(run);
             run = 1;
@@ -1321,23 +1323,25 @@ export class Terrain {
      * edits from the same place.
      */
     applyMask(runs, hashes = null) {
-        const mask = this.imageData.data;
+        const mask = this.mask;
         const visual = this.ctx.getImageData(0, 0, this.width, this.height);
         const px = visual.data;
-        let i = 3, solid = false;
+        let i = 0, solid = false;
         for (const run of runs) {
-            const end = Math.min(mask.length, i + run * 4);
-            for (; i < end; i += 4) {
+            const end = Math.min(mask.length, i + run);
+            for (; i < end; i++) {
                 mask[i] = solid ? 255 : 0;
+                const a = i * 4 + 3; // alpha byte of this pixel
                 if (!solid) {
-                    if (px[i] !== 0) px[i] = 0;
-                } else if (px[i] < 128) {
-                    px[i - 3] = 101; px[i - 2] = 67; px[i - 1] = 33; px[i] = 255;
+                    if (px[a] !== 0) px[a] = 0;
+                } else if (px[a] < 128) {
+                    px[a - 3] = 101; px[a - 2] = 67; px[a - 1] = 33; px[a] = 255;
                 }
             }
             solid = !solid;
         }
         this.ctx.putImageData(visual, 0, 0);
+        this.dirtyAll = true;
         this._maskValid = true;
         if (hashes) {
             this.baseHash = hashes[0];
@@ -1380,8 +1384,7 @@ export class Terrain {
             return y >= this.height; // Below world = collision
         }
 
-        const idx = (y * this.width + x) * 4;
-        return this.imageData.data[idx + 3] > 128; // Alpha > 50%
+        return this.mask[y * this.width + x] !== 0;
     }
 
 
@@ -1466,6 +1469,13 @@ export class Terrain {
         }
         this.ctx.restore();
 
+        // Everything painted above, charred rim included
+        let reach = r + 5;
+        for (const l of lobes) {
+            reach = Math.max(reach, Math.hypot(l.x - cx, l.y - cy) + l.r + 4);
+        }
+        this.markDirty(cx - reach, cy - reach, reach * 2, reach * 2);
+
         if (updateMask) {
             // Canvas anti-aliasing differs between browsers and GPUs, so
             // the mask is never read back from the picture: it gets the
@@ -1516,10 +1526,11 @@ export class Terrain {
         }
 
         this.ctx.restore();
+        this.markDirty(x, y, width, height);
 
         // The beam is solid ground now. (The instant-replay ghost terrain
         // has a picture but no mask.)
-        if (this.imageData) {
+        if (this.mask) {
             this.fillMaskRect(x, y, width, height);
             this.noteMaskOp(2, x, y, width, height);
         }
@@ -1546,11 +1557,59 @@ export class Terrain {
         return true;
     }
 
-    /**
-     * Get the terrain canvas for rendering
-     */
+    /** The terrain picture itself (CPU-side: for export and read-back). */
     getCanvas() {
         return this.canvas;
+    }
+
+    /** Note that part of the picture changed since it was last drawn. */
+    markDirty(x, y, w, h) {
+        if (this.dirtyAll) return;
+        // Nobody is drawing (hidden tab): stop collecting, copy it all later
+        if (this.dirtyRects.length >= MAX_DIRTY_RECTS) {
+            this.dirtyAll = true;
+            this.dirtyRects.length = 0;
+            return;
+        }
+        this.dirtyRects.push({ x, y, w, h });
+    }
+
+    /**
+     * The terrain as the renderer should draw it. Drawing the CPU-side
+     * canvas makes the browser upload the whole 2400x1200 picture again
+     * after every edit, several milliseconds per explosion or blowtorch
+     * frame; this copy lives on the GPU and only the edited parts travel.
+     */
+    getDisplayCanvas() {
+        if (!this.displayCanvas) {
+            this.displayCanvas = document.createElement('canvas');
+            this.displayCanvas.width = this.width;
+            this.displayCanvas.height = this.height;
+            this.displayCtx = this.displayCanvas.getContext('2d');
+            this.dirtyAll = true;
+        }
+        if (this.dirtyAll) {
+            this.displayCtx.clearRect(0, 0, this.width, this.height);
+            this.displayCtx.drawImage(this.canvas, 0, 0);
+        } else {
+            for (const r of this.dirtyRects) {
+                const x = Math.max(0, Math.floor(r.x)), y = Math.max(0, Math.floor(r.y));
+                const w = Math.min(this.width, Math.ceil(r.x + r.w)) - x;
+                const h = Math.min(this.height, Math.ceil(r.y + r.h)) - y;
+                if (w > 0 && h > 0) this.displayCtx.putImageData(this.ctx.getImageData(x, y, w, h), x, y);
+            }
+        }
+        this.dirtyAll = false;
+        this.dirtyRects.length = 0;
+        return this.displayCanvas;
+    }
+
+    /** Give the GPU copy's memory back (rebuilt if it is drawn again). */
+    releaseDisplayCanvas() {
+        if (!this.displayCanvas) return;
+        this.displayCanvas.width = this.displayCanvas.height = 0;
+        this.displayCanvas = null;
+        this.displayCtx = null;
     }
 
     /**
@@ -1558,7 +1617,7 @@ export class Terrain {
      * This ensures the top half and multi-layered areas are all considered.
      */
     getAllSpawnPoints(options = {}) {
-        if (!this.imageData) return [];
+        if (!this.mask) return [];
         options = options || {};
 
         // The column scan is the expensive part and the koala spawner and the

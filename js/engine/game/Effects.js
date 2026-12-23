@@ -138,9 +138,6 @@ export const Effects = {
     },
 
     /**
-     * Create floating text (for damage numbers, healing, etc.)
-     */
-    /**
      * Flash a big "SUDDEN DEATH" banner over the battlefield. Built and animated
      * entirely in JS (Web Animations API) so it needs no extra HTML/CSS, and
      * auto-removes itself so rematches don't stack banners.
@@ -186,6 +183,9 @@ export const Effects = {
         this._suddenDeathBanner = null;
     },
 
+    /**
+     * Create floating text (for damage numbers, healing, etc.)
+     */
     createFloatingText(x, y, text, color = '#fff') {
         this.addParticle({
             type: 'floatingText',

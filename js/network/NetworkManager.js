@@ -40,7 +40,8 @@ const RELAY_TYPES = new Set(['chat']);
 
 // PeerJS is only needed online: it loads on the first host/join instead of
 // blocking every page load (offline / single player never fetch it)
-const PEERJS_URL = 'https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js';
+// (our own copy: the unmodified 1.5.2 release from npm, MIT licensed)
+const PEERJS_URL = new URL('../vendor/peerjs-1.5.2.min.js', import.meta.url).href;
 let peerJsPromise = null;
 function loadPeerJS() {
     if (typeof window !== 'undefined' && window.Peer) return Promise.resolve(window.Peer);
@@ -760,7 +761,20 @@ export class NetworkManager extends EventEmitter {
         // Messages only the host may send: a host never acts on them
         if (this.isHost && HOST_ONLY_TYPES.has(data.type)) return;
 
-        // Host: forward chat to the other guests
+        // Host: forward chat to the other guests, signed with the sender's
+        // own seat (whatever name the message itself claims)
+        if (this.isHost && sourceConn && data.type === 'chat') {
+            const entry = this.roster.find(r => r.peerId === sourceConn.peer);
+            if (!entry) return;
+            data = {
+                type: 'chat',
+                message: String(data.message ?? '').slice(0, 200),
+                name: entry.name,
+                color: entry.color || null,
+                spectator: !!entry.spectator,
+                timestamp: Date.now()
+            };
+        }
         if (this.isHost && sourceConn && RELAY_TYPES.has(data.type)) {
             this.broadcastExcept(sourceConn.peer, data);
         }

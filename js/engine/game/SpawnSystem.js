@@ -12,6 +12,10 @@ import { log } from '../../utils/Logger.js';
 import { sanitizeStyle } from '../../utils/TeamStyles.js';
 import { TEAM_COLORS, TEAM_COLOR_LABELS } from '../../utils/TeamColors.js';
 
+const EDGE_MARGIN = 60;      // no spawning this close to the sides of the world
+const SPAWN_HEIGHT = 20;     // spawn points sit this far above the ground
+const MIN_STEADY_SPOTS = 30;
+
 export const SpawnSystem = {
     /**
      * Create teams and place koalas
@@ -78,7 +82,7 @@ export const SpawnSystem = {
         // STEP 1: Pre-scan the entire map for valid spawn points
         // This must happen AFTER the map is loaded (which it is, since start() awaits loadCustomMap)
         log.debug('🗺️ Scanning map for valid spawn points...');
-        this.validSpawnPoints = this.terrain.getAllSpawnPoints(this.getSpawnScanBounds());
+        this.validSpawnPoints = this.scanSpawnPoints();
         log.debug(`✅ Found ${this.validSpawnPoints.length} valid spawn points on map`);
 
         // Track all spawned positions to avoid overlap
@@ -250,6 +254,16 @@ export const SpawnSystem = {
         };
     },
 
+    /** Every spot a koala could spawn at on this map. */
+    scanSpawnPoints() {
+        const bounds = this.getSpawnScanBounds();
+        const points = this.terrain.getAllSpawnPoints(bounds);
+        if (points.length > 0) return points;
+        // A shallow map (one strip of ground, say) can lie entirely within
+        // the margin kept clear at the top: use all of it, not the open sea
+        return this.terrain.getAllSpawnPoints({ ...bounds, topY: this.mapBounds?.topY || 0 });
+    },
+
     /**
      * Resolve a spawn marker to a valid spawn position
      * @param {Object} marker - The marker position {x, y} from the editor
@@ -367,6 +381,28 @@ export const SpawnSystem = {
     },
 
     /**
+     * The spawn points a koala can actually stay on. On anything steeper it
+     * skids downhill as the match starts, now and then right into the water
+     * before its team has had a turn. (All of them, if the map is that steep.)
+     */
+    steadySpawnPoints() {
+        if (this._steadyFrom === this.validSpawnPoints) return this._steadySpots;
+        const limit = this.physics.slideRelease;
+        const steady = this.validSpawnPoints.filter(({ x, y }) => {
+            if (x < EDGE_MARGIN || x > this.worldWidth - EDGE_MARGIN) return false;
+            for (const dx of [-10, 0, 10]) {
+                const slope = this.physics.getSlopeAt(x + dx, y + SPAWN_HEIGHT);
+                if (slope === null || Math.abs(slope) > limit) return false;
+            }
+            return true;
+        });
+        this._steadyFrom = this.validSpawnPoints;
+        // Enough of them to spread everyone out, or it isn't worth it
+        this._steadySpots = steady.length >= MIN_STEADY_SPOTS ? steady : this.validSpawnPoints;
+        return this._steadySpots;
+    },
+
+    /**
      * Find a random safe spawn position anywhere on the map.
      * Uses a pre-calculated list of every valid standing surface to ensure
      * that characters can spawn in caves, on islands, and in the top half of the map.
@@ -378,8 +414,9 @@ export const SpawnSystem = {
         // 1. Get ALL potentially valid spawn points from the terrain engine
         // This scans the entire map once per game start
         if (!this.validSpawnPoints || this.validSpawnPoints.length === 0) {
-            this.validSpawnPoints = this.terrain.getAllSpawnPoints(this.getSpawnScanBounds());
+            this.validSpawnPoints = this.scanSpawnPoints();
         }
+        const spots = this.steadySpawnPoints();
 
         // If the map is completely empty or the scan failed, use a safety fallback
         if (!this.validSpawnPoints || this.validSpawnPoints.length === 0) {
@@ -387,19 +424,16 @@ export const SpawnSystem = {
             return { x: 100 + rand() * (this.worldWidth - 200), y: 100 };
         }
 
-        // 2. Use all valid points found in the scan
-        const safePoints = this.validSpawnPoints;
-
-        // 3. Shuffle the points for random selection (using seeded random for sync).
+        // 2. Shuffle the points for random selection (using seeded random for sync).
         // Fisher-Yates produces an unbiased, deterministic permutation — unlike
         // Array.sort with a random comparator, which is biased and unstable.
-        const shuffledPoints = [...(safePoints.length > 0 ? safePoints : this.validSpawnPoints)];
+        const shuffledPoints = [...spots];
         for (let i = shuffledPoints.length - 1; i > 0; i--) {
             const j = Math.floor(rand() * (i + 1));
             [shuffledPoints[i], shuffledPoints[j]] = [shuffledPoints[j], shuffledPoints[i]];
         }
 
-        // 3b. Bias toward the team's slice of the map: put in-band points
+        // 3. Bias toward the team's slice of the map: put in-band points
         // first (still randomly ordered within the band), with the rest kept
         // as fallback so we never fail to place a koala on cramped maps.
         let orderedPoints = shuffledPoints;
@@ -462,66 +496,6 @@ export const SpawnSystem = {
         const randomIndex = Math.floor(rand() * orderedPoints.length);
         const randomPoint = orderedPoints[randomIndex];
         return { ...randomPoint };
-    },
-
-    /**
-     * Find a safe spawn position near the ideal X
-     */
-    findSafeSpawnPosition(idealX) {
-        // Search pattern: check ideal X, then expanding outwards
-        const searchStep = 10;
-        const maxOffset = 300; // Search up to 300px away
-
-        for (let offset = 0; offset <= maxOffset; offset += searchStep) {
-            // Check both directions (except for offset 0)
-            const directions = offset === 0 ? [1] : [1, -1];
-
-            for (const dir of directions) {
-                const x = idealX + (offset * dir);
-
-                // Keep within world bounds with padding
-                if (x < 50 || x > this.worldWidth - 50) continue;
-
-                // Find ground level
-                const groundY = this.terrain.getGroundY(x);
-
-                // Avoid spawning in water
-                if (groundY >= this.worldHeight - 60) continue;
-
-                // Check for clearance around the spawn point
-                // Koala is roughly 24px wide, 30px tall
-                if (this.checkSpawnClearance(x, groundY)) {
-                    return { x, y: groundY - 20 };
-                }
-            }
-        }
-
-        // Fallback if no safe spot found (spawn high in air)
-        console.warn('Could not find safe spawn for X:', idealX);
-        return { x: idealX, y: 0 };
-    },
-
-    /**
-     * Check if area above ground is clear for spawning
-     */
-    checkSpawnClearance(x, groundY) {
-        const halfWidth = 18; // Slightly wider for safety
-        const height = 60; // Check higher for comfortable standing
-
-        // Check immediate body clearance (the space the koala will occupy)
-        for (let checkX = x - halfWidth; checkX <= x + halfWidth; checkX += halfWidth / 2) {
-            for (let checkY = groundY - 5; checkY >= groundY - height; checkY -= 8) {
-                if (this.terrain.checkCollision(checkX, checkY)) {
-                    return false; // Hit something (enclosed/cramped)
-                }
-            }
-        }
-
-        // NOTE: Removed "True Sky" check that required clear air all the way to Y=0
-        // That was preventing spawns under floating islands and multi-layered terrain
-        // We only need enough clearance for the koala to stand, not open sky above
-
-        return true;
     },
 
     /**

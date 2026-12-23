@@ -20,7 +20,7 @@ export const ACTIONS = [
     { id: 'jump', label: 'Jump (twice = back hop) / let go of rope' },
     { id: 'highJump', label: 'High jump (twice = backflip)' },
     { id: 'weaponMenu', label: 'Weapon menu' },
-    { id: 'cancel', label: 'Cancel / close menu' },
+    { id: 'cancel', label: 'Cancel shot / pause menu' },
     { id: 'timer1', label: 'Fuse 1 second' },
     { id: 'timer2', label: 'Fuse 2 seconds' },
     { id: 'timer3', label: 'Fuse 3 seconds' },
@@ -54,8 +54,7 @@ const DEFAULTS = {
     screenShake: true,
     instantReplay: true,     // replay the killing shot after a local turn
     autoCamera: true,        // zoom out to frame long shots / multi-blasts
-    touchControls: 'auto',   // 'auto' | 'on' | 'off'
-    seenTutorialPrompt: false
+    touchControls: 'auto'    // 'auto' | 'on' | 'off'
 };
 
 let cache = null;

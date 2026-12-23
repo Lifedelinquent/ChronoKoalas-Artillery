@@ -35,7 +35,7 @@ export class MenuManager {
             menu: ['lobby', 'game', 'editor'],
             lobby: ['menu', 'game'],
             game: ['gameover', 'menu', 'lobby'],
-            gameover: ['menu', 'lobby'],
+            gameover: ['menu', 'lobby', 'game'],
             editor: ['menu', 'game']
         };
     }
@@ -272,7 +272,7 @@ export class MenuManager {
             if (result.winner) {
                 winnerText.textContent = `🏆 ${result.winner.name} Wins!`;
                 winnerText.style.color = result.winner.color;
-                globalAudioManager.playTheme('victory');
+                globalAudioManager.playTheme(result.lost ? 'defeat' : 'victory');
             } else {
                 winnerText.textContent = '🤝 Draw!';
                 winnerText.style.color = '#f1c40f';

@@ -94,7 +94,15 @@ export class TouchControls {
             this.syncFuseLabel();
         });
         const help = this.makeUtil('?', 'Controls', () => this.onHelp?.());
-        util.append(weapons, this.fuseBtn, help);
+        // Only there while there is a shot (or homing marker) to call off
+        this.cancelBtn = this.makeUtil('✕', 'Cancel shot', () => {
+            this.game?.inputManager.dispatch({ t: 'press', a: 'cancel' });
+            this.game?.inputManager.dispatch({ t: 'release', a: 'cancel' });
+            this.syncButtons();
+        });
+        this.cancelBtn.classList.add('cancel', 'hidden');
+        this.fireBtn = clusters.act.querySelector('.fire');
+        util.append(this.cancelBtn, weapons, this.fuseBtn, help);
 
         const left = document.createElement('div');
         left.className = 'touch-side touch-left';
@@ -111,6 +119,16 @@ export class TouchControls {
         if (!this.fuseBtn || timer == null) return;
         const text = '⏱' + timer;
         if (this.fuseBtn.textContent !== text) this.fuseBtn.textContent = text;
+    }
+
+    /** Keep the buttons in step with the match (called on a timer). */
+    syncButtons() {
+        this.syncFuseLabel();
+        const game = this.game;
+        if (!game) return;
+        this.cancelBtn?.classList.toggle('hidden', !game.inputManager.secondaryAffectsSim());
+        const label = game.phase === 'armed' && game.isMyTurn() ? 'SHOOT' : 'FIRE';
+        if (this.fireBtn && this.fireBtn.textContent !== label) this.fireBtn.textContent = label;
     }
 
     makeUtil(label, title, fn) {
@@ -135,10 +153,10 @@ export class TouchControls {
         this.canvas.addEventListener('touchend', this.onTouchEnd, { passive: false });
         this.canvas.addEventListener('touchcancel', this.onTouchEnd, { passive: false });
         this.updateVisibility();
-        this.syncFuseLabel();
+        this.syncButtons();
         // The fuse can also change by keyboard or a CPU/replay: follow it
-        clearInterval(this.fuseTimer);
-        this.fuseTimer = setInterval(() => this.syncFuseLabel(), 250);
+        clearInterval(this.syncTimer);
+        this.syncTimer = setInterval(() => this.syncButtons(), 100);
     }
 
     detach() {
@@ -148,8 +166,8 @@ export class TouchControls {
             this.canvas.removeEventListener('touchend', this.onTouchEnd);
             this.canvas.removeEventListener('touchcancel', this.onTouchEnd);
         }
-        clearInterval(this.fuseTimer);
-        this.fuseTimer = null;
+        clearInterval(this.syncTimer);
+        this.syncTimer = null;
         this.game = null;
         this.canvas = null;
         this.touches.clear();
@@ -234,6 +252,11 @@ export class TouchControls {
     tap(clientX, clientY) {
         const game = this.game;
         const im = game.inputManager;
+        // A tap beside the open weapon menu only closes it
+        if (im.isWeaponMenuOpen) {
+            im.closeWeaponMenu();
+            return;
+        }
         const p = im.screenToWorld(clientX, clientY);
         const weapon = game.weaponManager.currentWeapon;
         const placesTarget = weapon && game.phase === 'aiming' &&

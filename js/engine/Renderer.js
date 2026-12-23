@@ -313,7 +313,7 @@ export class Renderer {
      * Draw terrain
      */
     drawTerrain() {
-        const terrainCanvas = this.game.terrain.getCanvas();
+        const terrainCanvas = this.game.terrain.getDisplayCanvas();
         // Blit only the visible part of the 2400×1200 map
         const v = this.view;
         if (!v) {
@@ -700,7 +700,8 @@ export class Renderer {
 
         // Check if this is a targetted weapon (airstrike, teleport)
         if (weapon && weapon.targetted) {
-            this.drawTargetCursor(ctx, koala.team.color, weapon.type);
+            const at = this.targetPointer();
+            if (at) this.drawTargetCursor(ctx, koala.team.color, weapon.type, at);
             return;
         }
 
@@ -708,9 +709,8 @@ export class Renderer {
         // the mouse is a placement cursor and there's nothing to aim yet
         if (weapon && weapon.requiresTarget) {
             if (!this.game.homingTarget) {
-                if (phase === 'aiming') {
-                    this.drawTargetCursor(ctx, koala.team.color, weapon.type);
-                }
+                const at = phase === 'aiming' && this.targetPointer();
+                if (at) this.drawTargetCursor(ctx, koala.team.color, weapon.type, at);
                 return;
             }
             this.drawHomingTargetMarker(this.game.homingTarget.x, this.game.homingTarget.y);
@@ -856,7 +856,7 @@ export class Renderer {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        const text = 'CLICK TO FIRE';
+        const text = document.body.classList.contains('touch-mode') ? 'TAP SHOOT' : 'CLICK TO FIRE';
         const w = ctx.measureText(text).width + 16;
 
         // Pill background
@@ -986,12 +986,23 @@ export class Renderer {
     }
 
     /**
+     * Where to draw the targetting cursor, or null. On your own turn that's
+     * your mouse; for a remote player or a replay it's where THEY last
+     * pointed, and a CPU has no pointer to show.
+     */
+    targetPointer() {
+        const game = this.game;
+        const im = game.inputManager;
+        if (!game.isReplay && game.isMyTurn()) return im.mouse;
+        if (game.getCurrentTeam()?.isCPU) return null;
+        const p = im.simPointer;
+        return p.x || p.y ? p : null;
+    }
+
+    /**
      * Draw target cursor for targetted weapons
      */
-    drawTargetCursor(ctx, color, weaponType) {
-        const mouse = this.game.inputManager.mouse;
-        const x = mouse.x;
-        const y = mouse.y;
+    drawTargetCursor(ctx, color, weaponType, { x, y }) {
 
         const time = performance.now() / 500;
         const pulseSize = 20 + Math.sin(time * 3) * 5;
@@ -1328,20 +1339,6 @@ export class Renderer {
         ctx.fill();
         // (No countdown on thrown grenades — by request; timers for other
         // fused projectiles are drawn in one place, see drawProjectiles)
-    }
-
-    /**
-     * Draw bullet
-     */
-    drawBullet(ctx) {
-        ctx.fillStyle = '#f1c40f';
-        ctx.beginPath();
-        ctx.ellipse(0, 0, 6, 3, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = '#d4ac0d';
-        ctx.lineWidth = 1;
-        ctx.stroke();
     }
 
     /**

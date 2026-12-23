@@ -578,6 +578,43 @@ kbd {
     overflow-y: auto;
 }
 
+/* In-match menu: above the touch pads, below the settings modal it opens */
+#pause-menu {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.6);
+    z-index: 1800;
+    padding: 16px;
+}
+
+#pause-menu.hidden,
+#btn-pause.hidden { display: none; }
+
+.pause-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--bg-dark);
+    border: 3px solid #4a5568;
+    border-radius: 16px;
+    padding: 20px 24px;
+    width: min(340px, 100%);
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.pause-card h2 {
+    font-family: 'Bangers', cursive;
+    color: var(--accent-gold);
+    font-size: 2rem;
+    text-align: center;
+}
+
+.pause-note { text-align: center; opacity: 0.75; font-size: 0.9rem; }
+
 .controls-card h2 {
     font-family: 'Bangers', cursive;
     color: var(--accent-gold);
@@ -649,6 +686,9 @@ kbd {
 
 .touch-btn.down { background: rgba(241, 196, 15, 0.45); border-color: var(--accent-gold); }
 .touch-btn.util { width: 46px; height: 46px; font-size: 1.1rem; border-radius: 50%; }
+
+.touch-btn.cancel { background: rgba(231, 76, 60, 0.7); }
+.touch-btn.hidden { display: none; }
 
 .touch-btn.fire {
     grid-column: 1 / span 2;
@@ -741,6 +781,27 @@ body.touch-mode #tutorial-panel { top: 150px; }
     .replay-label { display: none; }
 }
 
+/* Portrait phones: everything in the bar and both thumb pads must fit */
+@media (max-width: 480px) {
+    #hud { grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
+    #turn-timer { width: auto; min-width: 44px; }
+    #wind-indicator { padding: 6px 10px; gap: 6px; }
+    .wind-icon { display: none; }
+    .wind-meter { width: 56px; }
+    /* The thumb pad has its own help button */
+    body.touch-mode #btn-help { display: none; }
+
+    .touch-side { gap: 8px; }
+    .touch-btn { width: 50px; height: 54px; }
+    .touch-move { grid-template-columns: repeat(2, 50px); }
+    .touch-aim { grid-template-columns: 50px; }
+    .touch-act { grid-template-columns: repeat(2, 50px); grid-template-rows: 54px 70px; }
+    .touch-btn.fire { width: 108px; height: 70px; }
+    /* Under the team list: at the bottom it would cover a koala low on the map */
+    body.touch-mode #power-bar-container { bottom: auto; top: 262px; }
+    body.touch-mode #game-chat { bottom: 280px; }
+}
+
 /* ---------- Short screens (laptops, landscape phones) ---------- */
 .menu-container {
     max-height: calc(100vh - 24px);
@@ -768,7 +829,7 @@ body.touch-mode #tutorial-panel { top: 150px; }
 
 #gameover-screen {
     background: linear-gradient(rgba(10, 12, 24, 0.82), rgba(10, 12, 24, 0.82)),
-        url('../assets/title_bg.png') no-repeat center center / cover;
+        url('../assets/title_bg.webp') no-repeat center center / cover;
 }
 
 /* Online match: connection chip in the HUD (ping / what we're waiting for) */

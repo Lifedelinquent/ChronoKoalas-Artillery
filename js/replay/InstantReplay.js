@@ -195,6 +195,8 @@ export class InstantReplay {
         view.height = canvas.height;
         view.theme = this.game.terrain.theme;
         view.updateCollisionMask = () => {};
+        view.getDisplayCanvas = () => canvas; // already GPU-side
+        view.markDirty = () => {};
         view.checkCollision = () => false;
         return view;
     }

@@ -76,7 +76,7 @@ Then open the address it prints (default `http://localhost:8080`).
 |--------|--------------|
 | `npm start` | Serve the game locally |
 | `npm test` | Open the simulation test page (`/tests/`) |
-| `npm run check` | Syntax-check every script with Node |
+| `npm run check` | Syntax-check every script with Node and confirm `sw.js` is up to date |
 | `npm run sw` | Regenerate the service worker's offline file list — run before deploying changed files |
 
 ## 🧪 Tests
